@@ -1,0 +1,113 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  /* Lair palette (lair.one): bg #11151b, panel #191f27, line #303640, ink #f2f0eb, muted #a7adb6, accent #f08a4b */
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body { font-family: -apple-system, "Segoe UI", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; color: #f2f0eb; background: #11151b; word-break: keep-all; }
+  .canvas { width: 1280px; height: 800px; display: flex; overflow: hidden; }
+  .left { width: 600px; padding: 88px 56px 56px 80px; display: flex; flex-direction: column; }
+  .brand { display: flex; align-items: center; gap: 14px; font-weight: 700; font-size: 22px; color: #f2f0eb; }
+  .brand img { width: 44px; height: 44px; }
+  h1 { font-size: 46px; line-height: 1.18; margin: 36px 0 24px; letter-spacing: -0.01em; }
+  ul { list-style: none; padding: 0; margin: 0; font-size: 21px; line-height: 1.45; color: #a7adb6; }
+  li { padding-left: 28px; position: relative; margin-bottom: 16px; }
+  li::before { content: ""; position: absolute; left: 4px; top: 11px; width: 10px; height: 10px; border-radius: 2px; background: #f08a4b; }
+  .right { flex: 1; display: flex; align-items: center; justify-content: center; background: radial-gradient(circle at 60% 40%, #232b37, #191f27 70%); border-left: 1px solid #303640; }
+  .stage { transform: scale(1.5); transform-origin: center; width: 340px; }
+  .bar { display: flex; align-items: center; gap: 6px; height: 36px; padding: 0 8px; border-radius: 10px 10px 0 0; background: #35363a; }
+  .omni { flex: 1; height: 24px; border-radius: 12px; background: #202124; }
+  .act { width: 26px; height: 26px; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: #4a4c50; }
+  .act img { width: 16px; height: 16px; }
+  .dotx { width: 14px; height: 14px; border-radius: 50%; background: #5f6368; }
+  .popup { margin: 6px 0 0 auto; width: 320px; border-radius: 10px; overflow: hidden; background: #1e1f22; border: 1px solid #303640; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5); }
+  .popup iframe { width: 320px; height: 236px; border: 0; display: block; }
+  /* how it works */
+  .how { width: 1280px; height: 800px; padding: 72px 80px; display: flex; flex-direction: column; }
+  .how h1 { margin: 28px 0 44px; font-size: 42px; }
+  .flow { display: flex; align-items: center; gap: 20px; }
+  .box { flex: 1; height: 150px; border-radius: 14px; background: #191f27; border: 1px solid #303640; padding: 22px 24px; }
+  .box b { display: block; font-size: 22px; margin-bottom: 8px; }
+  .box span { font-size: 17px; color: #a7adb6; line-height: 1.4; }
+  .box.ext { border-top: 6px solid #f08a4b; }
+  .box.host { border-top: 6px solid #a7adb6; }
+  .box.app { border-top: 6px solid #f2f0eb; }
+  .arrow { font-size: 34px; color: #a7adb6; }
+  .notes { margin-top: 48px; display: grid; grid-template-columns: 1fr 1fr; gap: 18px 48px; }
+  .notes li { font-size: 19px; margin: 0; }
+  /* promo tile */
+  .tile { width: 440px; height: 280px; display: flex; flex-direction: column; justify-content: center; padding: 0 36px; background: radial-gradient(circle at 85% 15%, #2a3340, #11151b 65%); color: #f2f0eb; border-bottom: 6px solid #f08a4b; }
+  .tile img { width: 72px; height: 72px; }
+  .tile b { font-size: 30px; margin-top: 18px; }
+  .tile span { font-size: 17px; margin-top: 8px; color: #a7adb6; line-height: 1.35; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+const q = new URLSearchParams(location.search);
+const lang = q.get("lang") || "en";
+const kind = q.get("kind") || "hero";
+const T = {
+  en: {
+    heroTitle: "Let Lair's AI work in your real browser",
+    heroPoints: [
+      "Lair reads, screenshots, clicks and types in tabs you choose",
+      "Watch the tab live inside Lair and take over with your own mouse and keyboard",
+      "AI tabs open in a separate Lair window, so your own tabs stay yours",
+    ],
+    howTitle: "How it works",
+    ext: ["Browser extension", "Drives tabs with the browser's DevTools Protocol"],
+    host: ["Native host", "Small helper the browser starts; Lair registers it"],
+    app: ["Lair app", "Desktop app on this computer"],
+    notes: [
+      "Talks only to the Lair app on the same computer",
+      "No content scripts, no host permissions, no remote code",
+      "The browser shows its debugging bar while a tab is driven",
+      "Press Cancel on that bar to detach at any time",
+    ],
+    tileSub: "Connect your browser to the Lair desktop app",
+  },
+  ko: {
+    heroTitle: "Lair의 AI가 실제 브라우저에서 일합니다",
+    heroPoints: [
+      "Lair가 고른 탭을 읽고, 찍고, 클릭하고, 입력합니다",
+      "Lair 안에서 그 탭 화면을 실시간으로 보고 내 마우스·키보드로 이어받을 수 있습니다",
+      "AI가 여는 탭은 따로 뜨는 Lair 창에 열려 쓰던 탭을 건드리지 않습니다",
+    ],
+    howTitle: "동작 방식",
+    ext: ["브라우저 확장", "브라우저의 DevTools 프로토콜로 탭을 다룹니다"],
+    host: ["네이티브 호스트", "브라우저가 띄우는 작은 도우미이며 Lair가 등록합니다"],
+    app: ["Lair 앱", "이 컴퓨터의 데스크톱 앱"],
+    notes: [
+      "같은 컴퓨터의 Lair 앱하고만 통신합니다",
+      "콘텐츠 스크립트·호스트 권한·원격 코드 없음",
+      "탭을 다루는 동안 브라우저가 디버깅 표시줄을 띄웁니다",
+      "그 표시줄의 '취소'를 누르면 언제든 끊을 수 있습니다",
+    ],
+    tileSub: "브라우저를 Lair 데스크톱 앱에 연결합니다",
+  },
+}[lang];
+const root = document.getElementById("root");
+const brand = `<div class="brand"><img src="/store/images/src/icon.svg" alt="">Lair Browser Bridge</div>`;
+const li = (a) => a.map((x) => `<li>${x}</li>`).join("");
+if (kind === "hero") {
+  root.innerHTML = `<div class="canvas"><div class="left">${brand}<h1>${T.heroTitle}</h1><ul>${li(T.heroPoints)}</ul></div>
+    <div class="right"><div class="stage"><div class="bar"><div class="omni"></div><div class="act"><img src="/store/images/src/icon.svg" alt=""></div><div class="dotx"></div></div><div class="popup"><iframe id="pf"></iframe></div></div></div></div>`;
+  fetch("/dist/popup.html").then((r) => r.text()).then((html) => {
+    document.getElementById("pf").srcdoc = html.replace("<head>",
+      '<head><base href="/dist/"><script src="/store/images/src/stub.js"><\/script>');
+  });
+} else if (kind === "how") {
+  const box = (cls, [b, s]) => `<div class="box ${cls}"><b>${b}</b><span>${s}</span></div>`;
+  root.innerHTML = `<div class="how">${brand}<h1>${T.howTitle}</h1>
+    <div class="flow">${box("ext", T.ext)}<div class="arrow">&harr;</div>${box("host", T.host)}<div class="arrow">&harr;</div>${box("app", T.app)}</div>
+    <ul class="notes">${li(T.notes)}</ul></div>`;
+} else {
+    root.innerHTML = `<div class="tile"><img src="/store/images/src/icon.svg" alt=""><b>Lair Browser Bridge</b><span>${T.tileSub}</span></div>`;
+}
+</script>
+</body>
+</html>

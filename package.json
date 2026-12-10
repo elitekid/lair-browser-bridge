@@ -1,0 +1,21 @@
+{
+  "name": "lair-browser-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "Chrome MV3 extension that connects the browser to the Lair desktop app over Native Messaging",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run test/unit",
+    "test:e2e": "node test/e2e/run.mjs",
+    "extension-id": "node scripts/extension-id.mjs"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.3.10",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

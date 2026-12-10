@@ -1,0 +1,72 @@
+import { LIMITS, type TabInfo } from "../protocol";
+
+/** Reconnect delay for attempt n (0-based): base * 2^n capped at max (1, 2, 4 … 30 s with the PROTOCOL 4 limits). */
+export function backoffMs(attempt: number): number {
+  return Math.min(LIMITS.reconnectMaxMs, LIMITS.reconnectBaseMs * 2 ** attempt);
+}
+
+/** Subset of chrome.tabs.Tab used by toTabInfo. */
+export type ChromeTabLike = {
+  id?: number;
+  windowId: number;
+  url?: string;
+  pendingUrl?: string;
+  title?: string;
+  active: boolean;
+  status?: string;
+  favIconUrl?: string;
+};
+
+/** chrome tab → TabInfo. An empty or missing url falls back to pendingUrl, then "". status "complete" only when status === "complete". favIconUrl only when non-empty. */
+export function toTabInfo(t: ChromeTabLike, attached: boolean, lairOwned: boolean): TabInfo | null {
+  if (t.id === undefined) return null;
+  return {
+    tabId: t.id,
+    windowId: t.windowId,
+    url: t.url || t.pendingUrl || "",
+    title: t.title ?? "",
+    active: t.active,
+    attached,
+    lairOwned,
+    status: t.status === "complete" ? "complete" : "loading",
+    ...(t.favIconUrl && { favIconUrl: t.favIconUrl }),
+  };
+}
+
+/** Validates params: returns an error message string for the first problem, or null. spec: field → "number" | "string" | "boolean" | "string[]" with "?" suffix for optional. */
+export function checkParams(params: unknown, spec: Record<string, string>): string | null {
+  if (params === null || typeof params !== "object" || Array.isArray(params)) {
+    return "params must be an object";
+  }
+  const fields = params as Record<string, unknown>;
+  for (const [name, rule] of Object.entries(spec)) {
+    const optional = rule.endsWith("?");
+    const type = optional ? rule.slice(0, -1) : rule;
+    const value = Object.hasOwn(fields, name) ? fields[name] : undefined;
+    if (value === undefined) {
+      if (optional) continue;
+      return `params.${name} is required`;
+    }
+    const valid = type === "string[]"
+      ? Array.isArray(value) && Array.from(value).every((item) => typeof item === "string")
+      : typeof value === type && (type !== "number" || Number.isFinite(value));
+    if (!valid) return `params.${name} must be a ${type}`;
+  }
+  return null;
+}
+
+/** Expected document for an action (PROTOCOL 2.5 execution-time check). */
+export type DocumentExpect = { expectOrigin?: string; expectDocumentId?: string };
+
+/** Current document of the tab's main frame. */
+export type DocumentNow = { url: string; documentId: string };
+
+/** PROTOCOL 2.5: null when every given expectation holds (or none is given), otherwise the current { origin, documentId }. origin is the URL origin ("null" for opaque or unparsable URLs). */
+export function documentMismatch(expect: DocumentExpect, now: DocumentNow): { origin: string; documentId: string } | null {
+  if (expect.expectOrigin === undefined && expect.expectDocumentId === undefined) return null;
+  let origin = "null";
+  try { origin = new URL(now.url).origin; } catch { /* stays "null" */ }
+  const differs = (expect.expectOrigin !== undefined && expect.expectOrigin !== origin) ||
+    (expect.expectDocumentId !== undefined && expect.expectDocumentId !== now.documentId);
+  return differs ? { origin, documentId: now.documentId } : null;
+}

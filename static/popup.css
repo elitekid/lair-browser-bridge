@@ -1,0 +1,58 @@
+:root {
+  color-scheme: light dark;
+  --bg: #fff;
+  --fg: #1f2328;
+  --muted: #656d76;
+  --hover: #f3f4f6;
+  --badge: #dbeafe;
+  --badge-fg: #1d4ed8;
+  --badge-alt: #e5e7eb;
+  --badge-alt-fg: #374151;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1e1f22;
+    --fg: #e6e8eb;
+    --muted: #9aa0a6;
+    --hover: #2b2d31;
+    --badge: #1e3a8a;
+    --badge-fg: #bfdbfe;
+    --badge-alt: #3a3d42;
+    --badge-alt-fg: #d1d5db;
+  }
+}
+body {
+  width: 320px;
+  margin: 0;
+  padding: 12px;
+  box-sizing: border-box;
+  background: var(--bg);
+  color: var(--fg);
+  font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+.status { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: #9ca3af; flex: none; }
+.dot.connected { background: #22c55e; }
+.dot.connecting { background: #eab308; }
+.dot.app_not_running { background: #f97316; }
+.dot.update_needed { background: #f97316; }
+.dot.host_missing, .dot.disconnected { background: #ef4444; }
+.hint { margin: 6px 0 0 18px; }
+.hint a { color: var(--badge-fg); }
+h2 { margin: 14px 0 4px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.tabs { display: flex; flex-direction: column; max-height: 300px; overflow-y: auto; }
+.row {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 6px; border: 0; border-radius: 6px; background: none;
+  color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.row:hover { background: var(--hover); }
+.fav { width: 16px; height: 16px; flex: none; }
+.text { flex: 1; min-width: 0; }
+.title, .host { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.host { font-size: 11px; color: var(--muted); }
+.badges { display: flex; gap: 4px; flex: none; }
+.badge { padding: 1px 6px; border-radius: 8px; font-size: 10px; background: var(--badge); color: var(--badge-fg); }
+.badge.alt { background: var(--badge-alt); color: var(--badge-alt-fg); }
+.empty { margin: 4px 0; color: var(--muted); }
+[hidden] { display: none !important; }

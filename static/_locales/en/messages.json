@@ -1,0 +1,18 @@
+{
+  "extName": { "message": "Lair Browser Bridge" },
+  "extDescription": { "message": "Connects this browser to the Lair desktop app so Lair can read and operate tabs." },
+  "statusConnected": { "message": "Connected to Lair" },
+  "statusConnecting": { "message": "Connecting…" },
+  "statusAppNotRunning": { "message": "Start the Lair app" },
+  "statusHostMissing": { "message": "Install and start Lair" },
+  "statusUpdateNeeded": {
+    "message": "Update needed (protocol $NEED$)",
+    "placeholders": { "need": { "content": "$1", "example": "2" } }
+  },
+  "statusDisconnected": { "message": "Disconnected. Retrying…" },
+  "downloadLink": { "message": "Download Lair" },
+  "tabsHeading": { "message": "Tabs Lair is using" },
+  "tabsEmpty": { "message": "No tabs yet" },
+  "badgeLair": { "message": "Lair" },
+  "badgeAttached": { "message": "attached" }
+}

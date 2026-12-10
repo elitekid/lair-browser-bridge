@@ -1,0 +1,18 @@
+{
+  "extName": { "message": "Lair Browser Bridge" },
+  "extDescription": { "message": "이 브라우저를 Lair 앱에 연결해 Lair가 탭을 읽고 조작할 수 있게 합니다." },
+  "statusConnected": { "message": "Lair에 연결되었습니다" },
+  "statusConnecting": { "message": "연결하는 중…" },
+  "statusAppNotRunning": { "message": "Lair 앱을 실행하세요" },
+  "statusHostMissing": { "message": "Lair를 설치하고 실행하세요" },
+  "statusUpdateNeeded": {
+    "message": "업데이트가 필요합니다(프로토콜 $NEED$)",
+    "placeholders": { "need": { "content": "$1", "example": "2" } }
+  },
+  "statusDisconnected": { "message": "연결이 끊겼습니다. 다시 연결하는 중…" },
+  "downloadLink": { "message": "Lair 내려받기" },
+  "tabsHeading": { "message": "Lair가 쓰는 탭" },
+  "tabsEmpty": { "message": "아직 탭이 없습니다" },
+  "badgeLair": { "message": "Lair" },
+  "badgeAttached": { "message": "연결됨" }
+}

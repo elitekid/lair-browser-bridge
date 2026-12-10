@@ -1,0 +1,232 @@
+import type { Emit, Handlers } from "../protocol";
+import { ensureAttached, onEvent, send } from "../cdp";
+import { adjustForFrameBytes, base64Bytes, screenshotPlan } from "../compute/frame";
+import { flowOnAck, flowOnFrame, flowOnTick, initialFlow } from "../compute/flow";
+import { stallAction, stallReason } from "../compute/stall";
+import { initialStats, statsOnSent, statsReport } from "../compute/stats";
+import { BridgeError, DEFAULTS, E, LIMITS, M, type FrameSource, type ScreencastMeta } from "../protocol";
+
+type Packet = { data: string; meta: ScreencastMeta; source: FrameSource };
+type Start = { tabId: number; maxWidth?: number; maxHeight?: number; quality?: number; everyNthFrame?: number; maxFps?: number };
+
+function newStream(streamId: string, p: Start) {
+  const now = Date.now();
+  return {
+    streamId, tabId: p.tabId, frameId: 0, flow: initialFlow(), stats: initialStats(now),
+    options: { maxUnacked: LIMITS.ackWindow, minIntervalMs: 1000 / (p.maxFps ?? DEFAULTS.screencast.maxFps) },
+    params: {
+      maxWidth: p.maxWidth ?? DEFAULTS.screencast.maxWidth,
+      maxHeight: p.maxHeight ?? DEFAULTS.screencast.maxHeight,
+      quality: p.quality ?? DEFAULTS.screencast.quality,
+    },
+    everyNthFrame: p.everyNthFrame ?? DEFAULTS.screencast.everyNthFrame,
+    lastScreencastFrameAt: now, lastShotAt: null as number | null,
+    /** streamId already returned to Lair: only then may screencast.ended name it (PROTOCOL 2.6). */
+    issued: false,
+    shotFailures: 0, shotInFlight: false, shotTimedOut: false, stalledReported: false, recoveryGeneration: 0,
+    packets: new Map<number, Packet>(), timer: undefined as ReturnType<typeof setInterval> | undefined,
+  };
+}
+type Stream = ReturnType<typeof newStream>;
+type StreamQueue = { tail: Promise<unknown>; generation: number };
+/** PROTOCOL 2.6 screencast.ended reason (a stream ended by something other than screencast.stop). */
+export type EndReason = "replaced" | "tab_closed" | "detached";
+
+export function screencast(emit: Emit) {
+  const streams = new Map<string, Stream>();
+  const byTab = new Map<number, Stream>();
+  const queues = new Map<number, StreamQueue>();
+  let counter = 0;
+  let generation = 0;
+  let unsubscribeFrames: (() => void) | undefined;
+  function queue<T>(id: number, job: (current: () => boolean) => Promise<T>) {
+    const state: StreamQueue = queues.get(id) ?? { tail: Promise.resolve(), generation: 0 };
+    const globalGeneration = generation;
+    const tabGeneration = state.generation;
+    const current = () => generation === globalGeneration && state.generation === tabGeneration;
+    const result = state.tail.then(() => job(current));
+    const tail = result.catch(() => {});
+    state.tail = tail;
+    queues.set(id, state);
+    void tail.then(() => { if (state.tail === tail) queues.delete(id); });
+    return result;
+  }
+  function removeStream(s: Stream) {
+    clearInterval(s.timer);
+    streams.delete(s.streamId);
+    byTab.delete(s.tabId);
+    s.packets.clear();
+    if (!streams.size) {
+      unsubscribeFrames?.();
+      unsubscribeFrames = undefined;
+    }
+  }
+  function forgetTab(id: number, reason?: EndReason) {
+    const state = queues.get(id);
+    if (state) state.generation++;
+    const s = byTab.get(id);
+    if (s) {
+      removeStream(s);
+      if (reason && s.issued) emit(M.screencastEnded, { streamId: s.streamId, tabId: s.tabId, reason });
+    }
+  }
+  function stopCDP(s: Stream) {
+    return send(s.tabId, "Page.stopScreencast").catch(() => {});
+  }
+  function stop(s: Stream) {
+    forgetTab(s.tabId);
+    return queue(s.tabId, () => stopCDP(s));
+  }
+  function startCDP(s: Stream) {
+    return send(s.tabId, "Page.startScreencast", { format: "jpeg", ...s.params, everyNthFrame: s.everyNthFrame });
+  }
+  function apply(s: Stream, change: ReturnType<typeof flowOnFrame>) {
+    s.flow = change.state;
+    const frame = change.send;
+    if (frame) {
+      const packet = s.packets.get(frame.frameId)!;
+      emit(M.screencastFrame, { streamId: s.streamId, tabId: s.tabId, frameId: frame.frameId, format: "jpeg", ...packet });
+      s.stats = statsOnSent(s.stats, frame.bytes, packet.source);
+      const next = adjustForFrameBytes(s.params, frame.bytes);
+      if (next) {
+        s.params = next;
+        void queue(s.tabId, async () => {
+          if (!streams.has(s.streamId) || s.params !== next) return;
+          await send(s.tabId, "Page.stopScreencast");
+          if (streams.has(s.streamId)) await startCDP(s);
+        }).catch(console.warn);
+      }
+    }
+    for (const id of s.packets.keys()) if (id !== s.flow.pending?.frameId) s.packets.delete(id);
+  }
+  function receive(s: Stream, packet: Packet) {
+    const frameId = ++s.frameId;
+    s.packets.set(frameId, packet);
+    apply(s, flowOnFrame(s.flow, { frameId, bytes: base64Bytes(packet.data) }, Date.now(), s.options));
+  }
+  function recover(s: Stream) {
+    s.shotFailures = 0;
+    s.shotTimedOut = false;
+    s.stalledReported = false;
+    s.recoveryGeneration++;
+  }
+  const onFrame: Parameters<typeof onEvent>[0] = (id, method, p) => {
+    if (method !== "Page.screencastFrame") return;
+    const s = byTab.get(id);
+    if (!s) return;
+    void send(id, "Page.screencastFrameAck", { sessionId: p.sessionId }).catch(console.warn);
+    s.lastScreencastFrameAt = Date.now();
+    recover(s);
+    const { deviceWidth, deviceHeight, offsetTop, pageScaleFactor, scrollOffsetX, scrollOffsetY, timestamp } = p.metadata;
+    receive(s, { source: "screencast", data: p.data,
+      meta: { deviceWidth, deviceHeight, offsetTop, pageScaleFactor, scrollOffsetX, scrollOffsetY, timestamp } });
+  };
+  async function tick(s: Stream) {
+    const now = Date.now();
+    apply(s, flowOnTick(s.flow, now, s.options));
+    if (now - s.stats.windowStart >= LIMITS.statusIntervalMs) {
+      const { state, report } = statsReport(s.stats, now);
+      s.stats = state;
+      emit(M.screencastStatus, { streamId: s.streamId, ...report });
+    }
+    const action = stallAction({
+      now, tabAlive: streams.has(s.streamId), lastScreencastFrameAt: s.lastScreencastFrameAt,
+      lastShotAt: s.lastShotAt, shotFailures: s.shotFailures, shotInFlight: s.shotInFlight,
+      shotTimedOut: s.shotTimedOut, stalledReported: s.stalledReported,
+    });
+    if (action === "none") return;
+    const recoveryGeneration = s.recoveryGeneration;
+    const stillStalled = () => streams.has(s.streamId) && recoveryGeneration === s.recoveryGeneration;
+    if (action === "report_stalled") {
+      s.stalledReported = true;
+      const tab = await chrome.tabs.get(s.tabId).catch(() => undefined);
+      if (!tab || !stillStalled()) return;
+      const win = await chrome.windows.get(tab.windowId).catch(() => undefined);
+      if (stillStalled()) emit(M.screencastStalled, { streamId: s.streamId, reason: stallReason(win?.state, tab.active) });
+    } else {
+      s.lastShotAt = now;
+      s.shotInFlight = true;
+      let completion: Promise<unknown> | undefined;
+      const trackCompletion = (command: Promise<unknown>) => { completion = command; };
+      try {
+        const { cssVisualViewport: v, cssContentSize: content, visualViewport: device } = await send(s.tabId, "Page.getLayoutMetrics", {}, LIMITS.shotTimeoutMs, trackCompletion);
+        if (!stillStalled()) return;
+        const viewport = { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight };
+        const { params } = screenshotPlan({ format: "jpeg", fullPage: false, ...s.params, viewport, content,
+          deviceScale: device.clientWidth / v.clientWidth });
+        const { data } = await send(s.tabId, "Page.captureScreenshot", params, LIMITS.shotTimeoutMs, trackCompletion);
+        if (!stillStalled()) return;
+        recover(s);
+        const pageScaleFactor = v.scale ?? 1;
+        // The clip is in zoom-adjusted CSS pixels. Undo that adjustment for screencast metadata.
+        receive(s, { source: "screenshot", data, meta: { deviceWidth: v.clientWidth * pageScaleFactor,
+          deviceHeight: v.clientHeight * pageScaleFactor,
+          pageScaleFactor, offsetTop: 0, scrollOffsetX: v.pageX, scrollOffsetY: v.pageY } });
+      } catch (error) {
+        if (stillStalled()) {
+          s.shotFailures++;
+          s.shotTimedOut = error instanceof BridgeError && error.code === E.timeout;
+        }
+      } finally {
+        await completion?.catch(() => {});
+        s.shotInFlight = false;
+        s.shotTimedOut = false;
+      }
+    }
+  }
+  const methods: Handlers["methods"] = {
+    [M.screencastStart]: (p: Start, expired?: () => boolean) => queue(p.tabId, async current => {
+      const checkCurrent = () => {
+        if (!current()) throw new BridgeError(E.notAttached, "Screencast start canceled");
+        // Lair already got `timeout` and never learns this streamId: do not leave a stream running for it.
+        if (expired?.()) throw new BridgeError(E.timeout, "Screencast start timed out");
+      };
+      checkCurrent();
+      await ensureAttached(p.tabId, () => !current());
+      checkCurrent();
+      const previous = byTab.get(p.tabId);
+      if (previous) {
+        removeStream(previous);
+        if (previous.issued) emit(M.screencastEnded, { streamId: previous.streamId, tabId: previous.tabId, reason: "replaced" });
+        await stopCDP(previous);
+        checkCurrent();
+      }
+      const s = newStream("s" + ++counter, p);
+      byTab.set(p.tabId, s);
+      streams.set(s.streamId, s);
+      unsubscribeFrames ??= onEvent(onFrame);
+      try {
+        await startCDP(s);
+        checkCurrent();
+        s.timer = setInterval(() => { void tick(s).catch(console.warn); }, LIMITS.streamTickMs);
+        s.issued = true;
+        return { streamId: s.streamId };
+      } catch (error) {
+        if (streams.has(s.streamId)) {
+          removeStream(s);
+          await stopCDP(s);
+        }
+        throw error;
+      }
+    }),
+    [M.screencastStop]: async ({ streamId }) => {
+      const s = streams.get(streamId);
+      if (s) await stop(s);
+      return {};
+    },
+  };
+  const events: Handlers["events"] = {
+    [M.screencastAck]: ({ streamId, frameId }) => {
+      const s = streams.get(streamId);
+      if (s) apply(s, flowOnAck(s.flow, frameId, Date.now(), s.options));
+    },
+  };
+  /** Link to Lair lost: nobody is watching, so stop every stream (timers and CDP screencast). */
+  function stopAll() {
+    generation++;
+    for (const s of streams.values()) void stop(s).catch(console.warn);
+  }
+  /** A screencast is open for this tab (someone is watching it in Lair). */
+  const watching = (tabId: number) => byTab.has(tabId);
+  return { methods, events, forgetTab, stopAll, watching };
+}
