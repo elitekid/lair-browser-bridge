@@ -17,8 +17,9 @@ export type ChromeTabLike = {
   favIconUrl?: string;
 };
 
-/** chrome tab → TabInfo. An empty or missing url falls back to pendingUrl, then "". status "complete" only when status === "complete". favIconUrl only when non-empty. */
-export function toTabInfo(t: ChromeTabLike, attached: boolean, lairOwned: boolean): TabInfo | null {
+/** chrome tab → TabInfo. An empty or missing url falls back to pendingUrl, then "". status "complete" only when status === "complete". favIconUrl only when non-empty.
+ * openerTabId only from `opener` (the parent matched by Page.windowOpen), never Chrome's own openerTabId on `t`. */
+export function toTabInfo(t: ChromeTabLike, attached: boolean, lairOwned: boolean, opener?: number): TabInfo | null {
   if (t.id === undefined) return null;
   return {
     tabId: t.id,
@@ -30,6 +31,7 @@ export function toTabInfo(t: ChromeTabLike, attached: boolean, lairOwned: boolea
     lairOwned,
     status: t.status === "complete" ? "complete" : "loading",
     ...(t.favIconUrl && { favIconUrl: t.favIconUrl }),
+    ...(opener !== undefined && { openerTabId: opener }),
   };
 }
 

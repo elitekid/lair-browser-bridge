@@ -413,6 +413,39 @@ async function runChecks(context, check) {
       return "클릭 및 한글 입력 확인";
     });
 
+    await check("15b input.failed", async () => {
+      const stream = context.stream;
+      assert.ok(stream?.id, "실행 중인 스트림 필요");
+      const failures = [];
+      const onFailed = (params) => failures.push(params);
+      peer.on("input.failed", onFailed);
+      try {
+        // An open alert makes the debugger refuse input (dialog_open): each event names the tab and its stream, and the
+        // input queued behind a failure is dropped, so a burst of 4 gives at most 4 events (usually 1).
+        try {
+          await evaluate("setTimeout(() => alert('e2e-input'), 50); 1");
+          await wait(async () => (await request("tabs.list")).tabs.find((t) => t.tabId === context.tabId)?.dialog, "alert 미표시");
+          for (const x of [10, 20, 30]) peer.sendEvt("input.mouse", { ...tab(), kind: "move", x, y: 10 });
+          peer.sendEvt("input.text", { ...tab(), text: "x" });
+          await wait(() => failures.length > 0, "input.failed 미수신");
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          assert.ok(failures.length <= 4 && failures.every((f) => f.tabId === context.tabId && f.streamId === stream.id),
+            `input.failed ${JSON.stringify(failures)}`);
+        } finally {
+          await request("page.dialog", { ...tab(), accept: true }).catch(() => {});
+        }
+        // Input after the failure is tried again, and success sends nothing.
+        const count = failures.length;
+        await evaluate("document.querySelector('#name').value = ''; document.querySelector('#name').focus(); 1");
+        peer.sendEvt("input.text", { ...tab(), text: "again" });
+        await wait(async () => (await evaluate(inputValue)).includes("again"), "실패 뒤 입력이 다시 들어가지 않음");
+        assert.equal(failures.length, count, "성공한 입력에 input.failed 가 옴");
+        return `대화상자 중 입력 4개에 input.failed ${count}개, 닫은 뒤 입력 반영`;
+      } finally {
+        peer.off("input.failed", onFailed);
+      }
+    });
+
     await check("16 tab.detach / page.read", async () => {
       try {
         await stopStream(context);
@@ -504,6 +537,7 @@ async function conversationCheck(context) {
       } finally { close(); }
       throw new Error(`${error.message}: parent ${tabId} ${opener}`);
     });
+    assert.equal(inherited.openerTabId, tabId, "window.open 으로 연 탭의 openerTabId 가 부모가 아님");
     // A link with target=_blank creates its tab with no address yet: it must still join before the match window ends.
     const known = new Set((await request("tabs.list")).tabs.map((t) => t.tabId));
     await request("page.evaluate", { tabId, expression:
@@ -516,6 +550,7 @@ async function conversationCheck(context) {
       return t?.conversation === "conv-a" && t.lairOwned ? t : null;
     }, 3000, signal, "_blank 링크로 연 탭이 대화를 물려받지 않음");
     const blankMs = Math.round(performance.now() - seenAt);
+    assert.equal((await listed(blank.tabId)).openerTabId, tabId, "_blank 링크로 연 탭의 openerTabId 가 부모가 아님");
     assert.ok(blankMs < 600, `_blank 링크로 연 탭이 ${blankMs}ms 뒤에야 대화를 물려받음`);
 
     // Handing a user tab to a conversation marks it transferred; detach clears that.
@@ -529,6 +564,7 @@ async function conversationCheck(context) {
       void targetId;
     } finally { close(); }
     assert.equal(userTab.lairOwned, false);
+    assert.equal(userTab.openerTabId, undefined, "손으로 연 탭에 openerTabId 가 있음");
     await request("tab.attach", { tabId: userTab.tabId, conversation: "conv-b" });
     const handed = await listed(userTab.tabId);
     assert.ok(handed.conversation === "conv-b" && handed.transferred === true, "tab.attach conversation 뒤 transferred 가 아님");
@@ -540,6 +576,7 @@ async function conversationCheck(context) {
       if (t && !opened.includes(t.tabId)) opened.push(t.tabId);
       return t?.conversation === "conv-b" && t.transferred === true && t.attached && !t.lairOwned ? t : null;
     }, 3000, signal, "넘긴 탭에서 연 탭이 붙은 채 대화를 물려받지 않음");
+    assert.equal(handedChild.openerTabId, userTab.tabId, "넘긴 탭에서 연 탭의 openerTabId 가 부모가 아님");
     await request("page.read", { tabId: handedChild.tabId });
     await request("tab.detach", { tabId: userTab.tabId });
     const released = await listed(userTab.tabId);

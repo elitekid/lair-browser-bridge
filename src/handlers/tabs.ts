@@ -19,14 +19,27 @@ function assign(id: number, value?: Assignment, onlyTransferred = false) {
   });
 }
 
+type Openers = Record<number, number>;
+/** PROTOCOL 2.4 TabInfo.openerTabId: the parent a tab's Page.windowOpen named; undefined parent forgets the tab. */
+function setOpener(id: number, parent?: number) {
+  return serialIds(async () => {
+    const entries: Openers = ((await chrome.storage.session.get(STORE.openers))[STORE.openers] as Openers | undefined) ?? {};
+    if (parent !== undefined) entries[id] = parent;
+    else if (entries[id] !== undefined) delete entries[id];
+    else return;
+    await chrome.storage.session.set({ [STORE.openers]: entries });
+  });
+}
+
 async function flags(downloadsFor?: string) {
-  const stored = await chrome.storage.session.get([STORE.ownedTabs, STORE.attachedTabs, STORE.assignments]);
+  const stored = await chrome.storage.session.get([STORE.ownedTabs, STORE.attachedTabs, STORE.assignments, STORE.openers]);
   const attached = stored[STORE.attachedTabs];
   const owned = stored[STORE.ownedTabs];
+  const openers = stored[STORE.openers] as Openers | undefined;
   // Forward the full tab, including pendingUrl when navigation has yet to commit.
   return (tab: chrome.tabs.Tab) => {
     const info = toTabInfo(tab, Array.isArray(attached) && attached.includes(tab.id),
-      Array.isArray(owned) && owned.includes(tab.id));
+      Array.isArray(owned) && owned.includes(tab.id), tab.id === undefined ? undefined : openers?.[tab.id]);
     if (!info) return null;
     const assignment: Assignment | undefined = (stored[STORE.assignments] as TabAssignments | undefined)?.[info.tabId];
     const state = pageState(info.tabId);
@@ -68,13 +81,14 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
     }
   }
   // PROTOCOL 2.4 (conversation of a new tab): a tab a page opened from a Lair tab or a handed-over tab joins that conversation.
+  /** True when it sent tabs.updated for the child. */
   async function inherit(id: number, parent: number) {
     await opening;
     const stored = await chrome.storage.session.get([STORE.assignments, STORE.ownedTabs]);
     const source = (stored[STORE.assignments] as TabAssignments | undefined)?.[parent];
     // The child copies the parent: a handed-over user tab's child stays the user's (not lairOwned) in that conversation.
     const owned = !!(stored[STORE.ownedTabs] as number[] | undefined)?.includes(parent);
-    if (!owned && !source?.transferred) return;
+    if (!owned && !source?.transferred) return false;
     // tabs.open or tab.attach may have given the child its own conversation while the parent was being found: that wins.
     const claimed = await serialIds(async () => {
       const entries = ((await chrome.storage.session.get(STORE.assignments))[STORE.assignments] as TabAssignments | undefined) ?? {};
@@ -84,19 +98,22 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
       await chrome.storage.session.set({ [STORE.assignments]: entries });
       return true;
     });
-    if (!claimed) return;
+    if (!claimed) return false;
     if (owned) await updateIds(STORE.ownedTabs, id, true);
     else {
       // A handed-over tab's child is a user tab Lair cannot attach on its own: attach it like its parent, or let it go.
       await ensureAttached(id).catch(async error => { warn(error); await assign(id); });
       await saveRun();
     }
+    // tabs.get last, with nothing awaited before emit: a tab closed meanwhile is not announced after tabs.removed.
+    const info = await flags();
     const child = await chrome.tabs.get(id).catch(() => null);
-    if (child) emit(M.tabsUpdated, { tab: (await flags())(child) });
+    if (child) emit(M.tabsUpdated, { tab: info(child) });
     else {
       await assign(id);
       if (owned) await updateIds(STORE.ownedTabs, id, false);
     }
+    return true;
   }
   // Chrome's openerTabId is the tab that was active when the new tab came, not the page that opened it
   // (a background Lair tab's window.open names the active tab). Page.windowOpen from an attached tab names the real one.
@@ -113,30 +130,32 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
   });
   // The same address is taken at once; any other only when the wait ends, so a tab still waiting does not take
   // the event of a tab created after it. Only events from the match window around the tab's creation count.
+  // exact: matched by address, so the parent is sure (TabInfo.openerTabId); any other match may be another tab's event.
   function takeWindowOpen(url: string, anyAddress: boolean, since: number) {
     while (windowOpens.length && windowOpens[0].at < Date.now() - 2 * LIMITS.windowOpenMatchMs) windowOpens.shift();
     const fits = (open: { at: number }) => open.at >= since;
     const exact = url ? windowOpens.findIndex(open => fits(open) && open.url === url) : -1;
     const index = exact >= 0 ? exact : anyAddress ? windowOpens.findIndex(fits) : -1;
-    return index < 0 ? undefined : windowOpens.splice(index, 1)[0].parent;
+    return index < 0 ? undefined : { parent: windowOpens.splice(index, 1)[0].parent, exact: exact >= 0 };
   }
-  function openerOf(tab: chrome.tabs.Tab & { id: number }, url: string): Promise<number | undefined> {
+  /** parent: who opened the tab; confirmed: named by that parent's Page.windowOpen (TabInfo.openerTabId). */
+  function openerOf(tab: chrome.tabs.Tab & { id: number }, url: string): Promise<{ parent?: number; confirmed?: true }> {
     const since = Date.now() - LIMITS.windowOpenMatchMs;
     return new Promise(resolve => {
-      const end = (parent: number | undefined) => {
+      const end = (found: { parent?: number; confirmed?: true }) => {
         clearTimeout(timer);
         wakers.delete(wake);
         waiting.delete(tab.id);
-        resolve(parent);
+        resolve(found);
       };
       // No Page.windowOpen: trust openerTabId only when that tab sends no events (not attached by Lair).
-      const done = (parent: number | undefined) =>
-        end(parent ?? (tab.openerTabId !== undefined && !pageState(tab.openerTabId) ? tab.openerTabId : undefined));
-      const wake = () => { const parent = takeWindowOpen(url, false, since); if (parent !== undefined) done(parent); };
+      const done = (found: ReturnType<typeof takeWindowOpen>) => end(found ? { parent: found.parent, ...(found.exact && { confirmed: true as const }) } :
+        { parent: tab.openerTabId !== undefined && !pageState(tab.openerTabId) ? tab.openerTabId : undefined });
+      const wake = () => { const found = takeWindowOpen(url, false, since); if (found) done(found); };
       const timer = setTimeout(() => done(takeWindowOpen(url, true, since)), LIMITS.windowOpenMatchMs);
       wakers.add(wake);
       waiting.set(tab.id, {
-        cancel: () => end(undefined),
+        cancel: () => end({}),
         address: next => { if (next && next !== url) { url = next; wake(); } },
       });
       wake();
@@ -146,7 +165,18 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
     const url = tab.pendingUrl || tab.url || "";
     if (tab.id !== undefined && (tab.openerTabId !== undefined || windowOpens.length) && inheritsOpener(url)) {
       const id = tab.id;
-      void openerOf({ ...tab, id }, url).then(parent => parent === undefined || parent === id ? undefined : inherit(id, parent)).catch(warn);
+      void openerOf({ ...tab, id }, url).then(async ({ parent, confirmed }) => {
+        if (parent === undefined || parent === id) return;
+        if (confirmed) await setOpener(id, parent);
+        // PROTOCOL 2.4 openerTabId: Lair hears of it at once, from inherit or from its own update.
+        if (!await inherit(id, parent) && confirmed) {
+          // tabs.get last, with nothing awaited before emit: a tab closed meanwhile is not announced after tabs.removed.
+          const info = await flags();
+          const child = await chrome.tabs.get(id).catch(() => null);
+          const tab = child && info(child);
+          if (tab) emit(M.tabsUpdated, { tab });
+        }
+      }).catch(warn);
     }
     // Only the first tab created there during the call is Lair's; later ones are someone else's.
     if (openingIn === undefined || tab.windowId !== openingIn || tab.id === undefined || openedTabs.length) return;
@@ -167,6 +197,7 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
     lairPending.delete(tabId);
     stop(tabId, "tab_closed");
     void assign(tabId).catch(warn);
+    void setOpener(tabId).catch(warn);
     void forget(tabId).catch(warn);
     void updateIds(STORE.ownedTabs, tabId, false).catch(warn);
     emit(M.tabsRemoved, { tabId });

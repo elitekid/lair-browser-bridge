@@ -49,6 +49,7 @@ export const M = {
   inputMouse: "input.mouse",
   inputKey: "input.key",
   inputText: "input.text",
+  inputFailed: "input.failed",
   agentPointer: "agent.pointer",
 } as const;
 
@@ -171,6 +172,8 @@ export type TabInfo = {
   lairOwned: boolean;
   status: "loading" | "complete";
   favIconUrl?: string;
+  /** PROTOCOL 2.4: the tab whose Page.windowOpen opened this one */
+  openerTabId?: number;
 };
 
 export type Box = { x: number; y: number; w: number; h: number };
@@ -310,6 +313,8 @@ export const STORE = {
   assignments: "assignments",
   /** { reason: ShareFailure; at: number } — the last share that failed (PROTOCOL 2.9), cleared by the next success */
   shareFailure: "shareFailure",
+  /** Record<tabId, parent tabId> — TabInfo.openerTabId (PROTOCOL 2.4) */
+  openers: "openers",
   /** number[] — tab ids Lair opened (TabInfo.lairOwned) */
   ownedTabs: "ownedTabs",
   /** number[] — tab ids the debugger is attached to by this extension */

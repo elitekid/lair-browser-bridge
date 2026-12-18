@@ -228,5 +228,7 @@ export function screencast(emit: Emit) {
   }
   /** A screencast is open for this tab (someone is watching it in Lair). */
   const watching = (tabId: number) => byTab.has(tabId);
-  return { methods, events, forgetTab, stopAll, watching };
+  /** The streamId Lair got for this tab's current screencast (PROTOCOL 2.6 input.failed). */
+  const streamOf = (tabId: number) => { const s = byTab.get(tabId); return s?.issued ? s.streamId : undefined; };
+  return { methods, events, forgetTab, stopAll, watching, streamOf };
 }

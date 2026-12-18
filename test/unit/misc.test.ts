@@ -25,6 +25,13 @@ describe("bridge utilities", () => {
     });
   });
 
+  it("names the opener only when given one, never from Chrome's own openerTabId", () => {
+    const tab = { id: 5, windowId: 2, active: false, openerTabId: 9 };
+    expect(toTabInfo(tab, true, true, 3)?.openerTabId).toBe(3);
+    expect(toTabInfo(tab, true, true, 0)?.openerTabId).toBe(0);
+    expect(toTabInfo(tab, true, true)).not.toHaveProperty("openerTabId");
+  });
+
   it("validates required, optional, finite, and array values in spec order", () => {
     const spec = { tabId: "number", url: "string?", active: "boolean?", items: "string[]?" };
     expect(checkParams({ tabId: 0, url: "", active: false, items: ["x"], extra: 1 }, spec)).toBeNull();

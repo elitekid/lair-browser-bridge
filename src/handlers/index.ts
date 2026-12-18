@@ -77,7 +77,7 @@ export function createHandlers(emit: Emit): Handlers {
   installDebugger((tabId, dialog) => forward(M.dialogOpening, { tabId, ...dialog }));
   installWindows();
   const cast = screencast(forward);
-  const humanInput = input();
+  const humanInput = input(forward, id => cast.streamOf(id));
   const aiPointer = pointer(forward, id => cast.watching(id));
   const forgetTab = (id: number, reason: EndReason) => {
     cast.forgetTab(id, reason);

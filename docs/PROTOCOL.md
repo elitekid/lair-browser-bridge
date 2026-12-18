@@ -105,7 +105,7 @@ Lair 응답: `{"ok":true,"result":{"protocol":1,"appVersion":"…"}}`. 판 번�
 ```ts
 type TabInfo = { tabId: number; windowId: number; url: string; title: string; active: boolean;
   attached: boolean; lairOwned: boolean; status: "loading" | "complete"; favIconUrl?: string;
-  conversation?: string; transferred?: boolean;
+  conversation?: string; transferred?: boolean; openerTabId?: number;
   dialog?: { type: string; message: string; defaultPrompt?: string };
   downloads?: { guid: string; name: string; state: string }[] };
 ```
@@ -121,11 +121,12 @@ type TabInfo = { tabId: number; windowId: number; url: string; title: string; ac
 | `page.dialog` | `{ tabId, accept: boolean, text?: string }` | `{}` — 열린 alert·confirm·prompt 에 확인(accept)·취소, prompt 면 `text` 입력 |
 | `page.console` | `{ tabId }` | `{ lines: string[] }` — 아래 '콘솔' |
 
-이 절의 `conversation`·`transferred`·`dialog`·`downloads`·`page.dialog`·`page.console`·`turnId` 는 판 1 안에서 더한 것이다(옛 확장은 모르는 필드로 무시하고 새 메서드에 `unknown_method` 를 준다).
+이 절의 `conversation`·`transferred`·`openerTabId`·`dialog`·`downloads`·`page.dialog`·`page.console`·`turnId` 는 판 1 안에서 더한 것이다(옛 확장은 모르는 필드로 무시하고 새 메서드에 `unknown_method` 를 준다).
 
 대화와 탭:
 - `conversation` 은 Lair 가 정한 대화 식별자(확장은 뜻을 모르는 문자열)다. `tabs.open` 에 주면 그 탭을 그 대화 것으로 적는다. 확장은 이 값을 브라우저가 켜져 있는 동안 탭마다 지니고(`TabInfo.conversation`), 확장을 다시 불러오거나 업데이트해도 2.3 의 방법으로 남긴다.
 - 물려받기: Lair 가 연 탭이나 대화로 넘긴 탭에서 페이지가 새 탭을 열면(`window.open`·`target="_blank"`) 새 탭이 부모의 대화와 `lairOwned` 를 물려받고 `tabs.updated` 로 알린다. 넘긴 탭에서 열린 새 탭은 사용자 탭이라 Lair 가 스스로 붙일 수 없으므로 확장이 바로 붙여(`attached:true`, `transferred:true`) 부모와 같은 상태로 알리고, 붙이지 못하면 물려받지 않는다. 새 탭 주소가 브라우저 안쪽 주소(`http`·`https`·`about:blank`·`data`·`blob` 가 아닌 것, 예: 새 탭 화면 `chrome://newtab/`)면 물려받지 않는다. 연 탭은 붙어 있는 부모가 보낸 CDP `Page.windowOpen`(1초 안, 주소가 같은 것 먼저)으로 정한다. 크롬 `openerTabId` 는 연 페이지가 아니라 그때 활성 탭을 가리키므로(배경 탭의 `window.open`) 부모가 붙어 있지 않아 `Page.windowOpen` 을 받을 수 없을 때만 쓴다.
+- 연 탭 번호(`TabInfo.openerTabId`): 위 방법으로 붙어 있는 부모의 `Page.windowOpen` 과 주소까지 같게 맞춘 새 탭이면(주소가 달라 시간으로만 맞춘 것은 다른 탭의 것일 수 있어 넣지 않는다. 붙지 않은 탭과 붙은 탭이 1초 안에 같은 주소를 열면 엇갈릴 수 있다 — 크롬 확장 API 로는 실제로 연 페이지를 알 수 없어 물려받기와 같은 한계다), 물려받기 여부와 관계없이 그 부모 `tabId` 를 `tabs.list`·`tabs.updated` 의 탭에 넣고, 맞춘 직후 `tabs.updated` 를 한 번 보낸다. 크롬 `openerTabId` 로만 짐작한 탭, 손으로 연 탭, 부모가 붙어 있지 않던 탭에는 없다. 부모가 닫혀도 값은 남고, 자식 탭이 닫히면 지운다. 확장을 다시 불러오거나 업데이트하면 그 전 탭들의 값은 사라진다. Lair 는 이 값이 있으면 여러 부모 후보 가운데 그 부모의 자식으로 따라가고, 없으면(옛 확장 포함) 자기 방법으로 판단한다.
 - 넘긴 탭: `tab.attach` 에 `conversation` 을 주면 사용자 탭을 그 대화로 넘긴 탭(`transferred:true`)으로 적는다. Lair 는 그 대화에만 이 탭을 쓰게 하고, 사용자 탭이라 닫지 않는다. `tab.detach` 나 디버거 분리(사용자가 표시줄의 "취소")면 넘김 표시를 지운다. 대화로 넘기는 흐름은 2.9 `share`(kind `page`)에서 시작한다.
 - `tabs.list` 에 예전 시험판이 보내던 `conversation`·`title` 은 무시한다.
 
@@ -252,6 +253,7 @@ type PageRead = {
 - 좌표 변환은 Lair 담당: 보기 칸의 픽셀 → 프레임 픽셀 → `meta.deviceWidth/Height` 기준 CSS 픽셀(`/ pageScaleFactor`, `offsetTop` 빼기). 확장은 받은 값을 `Input.dispatchMouseEvent`·`Input.dispatchKeyEvent`·`Input.insertText` 로 그대로 넣는다.
 - `modifiers` 비트: Alt=1, Ctrl=2, Meta=4, Shift=8 (CDP 와 같음).
 - move 는 Lair가 초당 30회 이하로 줄여 보낸다.
+- 입력 실패(확장→Lair 이벤트 `input.failed {tabId, streamId}`): 확장이 `input.*` 를 디버거로 넣지 못하면(디버거 붙이기 실패, CDP 오류, 열린 대화상자로 `dialog_open` 등) 보낸다. `streamId` 는 그 입력을 받았을 때 그 탭의 현행 `screencast.start` 응답 번호다. 그때 그 탭에 Lair 가 받은 스트림이 없으면 보내지 않는다(콘솔 경고만). 실패하면 그때 그 탭에 쌓여 있던 나머지 입력도 버린다(실패 뒤에 도착한 입력은 다시 넣어 보고, 또 실패하면 이벤트가 또 온다). 합쳐진 move 는 마지막 move 를 받았을 때의 스트림 번호를 쓴다. 탭 닫힘·분리·연결 끊김으로 취소된 입력은 실패로 보내지 않는다(그때는 `tabs.removed`·`tab.detached`·`screencast.ended` 가 온다). Lair 는 이 이벤트를 받으면 그 스트림의 보기 칸 조작을 멈추고, 사람이 탭을 다시 고르면 다시 시도한다. 판 1 안에서 더한 이벤트라 옛 확장은 보내지 않는다(실패를 알 수 없다).
 
 AI 동작 보이기(포인터 표시):
 - 확장은 AI 명령(`page.click`·`page.hover`·`page.type`·`page.scroll`·`page.press`)을 실행하기 직전에(`page.select` 포함) 이벤트 `agent.pointer {tabId, x, y, action:"move"|"click"|"type"|"scroll"|"press", ref?, box?}` 를 보낸다(x,y·box 는 CSS 픽셀, ref 만 받았으면 그 요소 가운데).

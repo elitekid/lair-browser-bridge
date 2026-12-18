@@ -34,7 +34,7 @@ inputs and outputs plain JSON-serialisable data. When a function's name, argumen
 | input.ts | `pointerPath` | from `{x,y}` or null, to `{x,y}`, steps | intermediate points (excludes `to`) |
 | browser.ts | `identifyBrowser` | `BrowserSignals` (brands, fullVersionList?, userAgent, braveApi, vivaldiWindow) | `{ name, version, engineVersion }` (PROTOCOL 2.3) |
 | misc.ts | `backoffMs` | attempt | delay ms |
-| misc.ts | `toTabInfo` | chrome tab fields, attached, lairOwned | `TabInfo` or null |
+| misc.ts | `toTabInfo` | chrome tab fields, attached, lairOwned, opener? (parent tabId) | `TabInfo` or null |
 | misc.ts | `checkParams` | params, spec | error message or null |
 | misc.ts | `documentMismatch` | `{ expectOrigin?, expectDocumentId? }`, `{ url, documentId }` | `{ origin, documentId }` or null |
 | misc.ts | `inheritsOpener` | new tab url (pendingUrl or url, "" when unknown) | boolean (PROTOCOL 2.4) |
