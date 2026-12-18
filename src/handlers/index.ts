@@ -1,5 +1,5 @@
 import type { Emit, Handlers, MethodHandler } from "../protocol";
-import { ensureAttached, installDebugger } from "../cdp";
+import { enableConsole, ensureAttached, installDebugger, pageState, send, setTurn } from "../cdp";
 import { checkParams } from "../compute/misc";
 import { BridgeError, E, M } from "../protocol";
 import { input } from "./input";
@@ -14,19 +14,21 @@ const expect = { expectOrigin: "string?", expectDocumentId: "string?" };
 const point = { ...tab, ...expect, ref: "string?", x: "number?", y: "number?" };
 const ack = { streamId: "string", frameId: "number" };
 const specs: Record<string, Record<string, string>> = {
-  [M.tabsList]: { lairOwnedOnly: "boolean?" }, [M.tabsOpen]: { url: "string", background: "boolean?" },
-  [M.tabsClose]: tab, [M.tabsActivate]: { ...tab, by: "string?" }, [M.tabAttach]: tab, [M.tabDetach]: tab,
-  [M.windowEnsure]: { width: "number?", height: "number?" }, [M.windowShow]: { windowId: "number" },
+  [M.pageDialog]: { ...tab, accept: "boolean", text: "string?" },
+  [M.pageConsole]: tab,
+  [M.tabsList]: { lairOwnedOnly: "boolean?", downloadsFor: "string?" }, [M.tabsOpen]: { url: "string", background: "boolean?", conversation: "string?" },
+  [M.tabsClose]: tab, [M.tabsActivate]: { ...tab, by: "string?" }, [M.tabAttach]: { ...tab, conversation: "string?" }, [M.tabDetach]: tab,
+  [M.windowEnsure]: { left: "number?", top: "number?", focused: "boolean?", width: "number?", height: "number?" }, [M.windowShow]: { windowId: "number" },
   [M.pageNavigate]: { ...tab, url: "string", waitUntil: "string?" },
   [M.pageBack]: tab, [M.pageForward]: tab, [M.pageReload]: tab, [M.pageSignals]: tab,
   [M.pageRead]: { ...tab, includeHidden: "boolean?", maxChars: "number?" },
   [M.pageScreenshot]: { ...tab, format: "string?", quality: "number?", fullPage: "boolean?", maxWidth: "number?" },
   [M.pageClick]: { ...point, button: "string?", clickCount: "number?" }, [M.pageHover]: point,
   [M.pageScroll]: { ...tab, ...expect, ref: "string?", dx: "number?", dy: "number?" },
-  [M.pageType]: { ...tab, ...expect, ref: "string?", text: "string", clear: "boolean?" },
+  [M.pageType]: { ...tab, ...expect, ref: "string?", text: "string", clear: "boolean?", expectField: "object?" },
   [M.pagePress]: { ...tab, ...expect, key: "string", modifiers: "string[]?" },
   [M.pageUpload]: { ...tab, ...expect, ref: "string", files: "string[]" },
-  [M.pageSelect]: { ...tab, ...expect, ref: "string", values: "string[]" },
+  [M.pageSelect]: { ...tab, ...expect, ref: "string", values: "string[]", expectField: "object?" },
   [M.pageWait]: { ...tab, ref: "string?", text: "string?", ms: "number?" },
   [M.pageEvaluate]: { ...tab, ...expect, expression: "string", awaitPromise: "boolean?" },
   [M.screencastStart]: { ...tab, quality: "number?", maxWidth: "number?", maxHeight: "number?", everyNthFrame: "number?", maxFps: "number?" },
@@ -60,6 +62,9 @@ function validate(name: string, p: Record<string, any>) {
       (!Number.isInteger(value) || value < 0)) bad(key);
     if (key === "quality" && value > 100) bad(key);
   }
+  const field = p.expectField;
+  if ("expectField" in spec && field !== undefined && (field === null || Array.isArray(field) ||
+    [field.type, field.autocomplete].some(value => value !== undefined && typeof value !== "string"))) bad("expectField");
   if (name === M.pagePress && p.modifiers?.some((m: string) => !["Alt", "Meta", "Shift", "Control"].includes(m))) bad("modifiers");
 }
 
@@ -69,7 +74,7 @@ export function createHandlers(emit: Emit): Handlers {
   output = emit;
   if (handlers) return handlers;
   const forward: Emit = (name, params) => output(name, params);
-  installDebugger();
+  installDebugger((tabId, dialog) => forward(M.dialogOpening, { tabId, ...dialog }));
   installWindows();
   const cast = screencast(forward);
   const humanInput = input();
@@ -83,11 +88,27 @@ export function createHandlers(emit: Emit): Handlers {
   for (const [name, handle] of Object.entries({ ...tabs(forward, forgetTab), ...windowMethods, ...pageMethods(aiPointer), ...cast.methods })) {
     methods[name] = async (p = {}, expired) => {
       validate(name, p);
+      if (name.startsWith("page.") && typeof p.turnId === "string") setTurn(p.tabId, p.turnId);
       // page.wait / page.navigate attach inside their own deadline (PROTOCOL: timeoutMs counts from the request start).
-      if (name.startsWith("page.") && name !== M.pageWait && name !== M.pageNavigate) await ensureAttached(p.tabId);
+      if (name.startsWith("page.") && name !== M.pageWait && name !== M.pageNavigate) await ensureAttached(p.tabId, expired);
       return (handle as MethodHandler)(p, expired);
     };
   }
+  // PROTOCOL 2.4: page.dialog skips the open-dialog check in send(), and the attach every other page.* gets (the dialog
+  // was seen on an attached tab); page.console attaches like any page command and turns capture on the first time.
+  methods[M.pageDialog] = async p => {
+    validate(M.pageDialog, p);
+    if (typeof p.turnId === "string") setTurn(p.tabId, p.turnId);
+    await send(p.tabId, "Page.handleJavaScriptDialog", { accept: p.accept, ...(p.text !== undefined && { promptText: p.text }) });
+    return {};
+  };
+  methods[M.pageConsole] = async (p, expired) => {
+    validate(M.pageConsole, p);
+    if (typeof p.turnId === "string") setTurn(p.tabId, p.turnId);
+    await ensureAttached(p.tabId, expired);
+    await enableConsole(p.tabId);
+    return { lines: pageState(p.tabId)?.lines?.splice(0) ?? [] };
+  };
   const events: Handlers["events"] = Object.create(null);
   for (const [name, handle] of Object.entries({ ...humanInput.events, ...cast.events })) {
     events[name] = p => {

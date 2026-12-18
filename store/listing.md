@@ -21,10 +21,13 @@ tabGroups:
 Tabs opened for Lair are put into a tab group named "Lair" in a separate window, so they are clearly marked and kept apart from the user's own tabs.
 
 storage:
-chrome.storage.session only, for runtime state: connection status, the IDs of tabs Lair opened or attached to, and the ID of the Lair window. Nothing is stored on disk and nothing is synced.
+chrome.storage.session for runtime state: connection status, the IDs of tabs Lair opened or attached to, and the ID of the Lair window. chrome.storage.local for a random install ID and a copy of a random ID for the current browser run and those tab and window IDs (with the browser's internal IDs for the same tabs), so Lair keeps its tabs when the extension is updated; the copy is not used after the browser restarts. No page content or personal data is stored, and nothing is synced.
 
 alarms:
 A one-minute alarm wakes the service worker to reconnect to the Lair app if the connection dropped (for example after Lair restarts).
+
+contextMenus:
+Adds right-click items ("Send selected text / image / link / this page / visible screen capture to Lair") on http and https pages. Choosing one sends that item to the Lair desktop app on the same computer, where the user picks the conversation. The keyboard shortcut (manifest "commands", default Alt+Shift+L) and the popup's "Send this page" button do the same. Nothing is sent unless the user chooses one of these.
 
 ## Remote code
 
@@ -35,10 +38,10 @@ Justification (if asked): All extension code is in the package. The extension ne
 ## Data usage (Chrome)
 
 Data collected (check these boxes):
-- Website content: page text, screenshots and the live screen of tabs Lair works with.
+- Website content: page text, screenshots and the live screen of tabs Lair works with, the page's console messages and download names when Lair asks, and the selected text, image or link the user chooses to send to Lair.
 - Web history: titles and URLs of the tabs Lair works with.
 
-Explanation: This data is sent only to the Lair desktop app on the same computer through Native Messaging, at the request of the user's Lair app. The extension itself sends nothing to any server and keeps nothing after the browser closes.
+Explanation: This data is sent only to the Lair desktop app on the same computer through Native Messaging, at the request of the user's Lair app or when the user chooses "Send to Lair". Password field values and cookies are never sent. The extension itself sends nothing to any server and keeps no page content after the browser closes (only the random IDs described under storage).
 
 Certify all three:
 - I do not sell or transfer user data to third parties, outside of the approved use cases.

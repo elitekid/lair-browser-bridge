@@ -6,7 +6,7 @@ so Lair's AI tools can read, screenshot and operate real browser tabs, and you c
 - Transport: Chrome Native Messaging (host `com.lair.browser_bridge`, registered by the Lair app; only this extension's ID is allowed).
 - Tab control: `chrome.debugger` (Chrome DevTools Protocol).
 - Protocol: [docs/PROTOCOL.md](docs/PROTOCOL.md) (the contract between this extension and Lair)
-- Browsers: Chrome, Edge, Brave, Chromium on macOS, Windows and Linux (Chrome 116+).
+- Browsers: Chrome, Edge, Brave, Naver Whale, Vivaldi, Chromium on macOS, Windows and Linux (Chrome 116+).
 
 Status: early development (protocol v1, first batch).
 
@@ -17,7 +17,7 @@ npm install
 npm run build          # → dist/
 ```
 
-Then open `chrome://extensions` (or `edge://extensions`, `brave://extensions`), turn on **Developer mode**,
+Then open `chrome://extensions` (or `edge://extensions`, `brave://extensions`, `whale://extensions`, `vivaldi://extensions`), turn on **Developer mode**,
 click **Load unpacked** and pick the `dist/` folder. Start Lair; the extension connects by itself — there is no
 pairing step. The toolbar popup shows the connection state and the tabs Lair is holding.
 
@@ -65,7 +65,7 @@ Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 The names "Lair" and "Lair Browser Bridge" and the Lair logos are not covered by the license. A modified
 build must use a different name and icon; see the
-[Lair trademark policy](https://github.com/elitekid/lair/blob/main/TRADEMARKS.md).
+Lair trademark policy (to be published with the Lair source).
 
 Contributing: [CONTRIBUTING.md](CONTRIBUTING.md) (commits are signed off under the DCO).
 Security reports: [SECURITY.md](SECURITY.md).

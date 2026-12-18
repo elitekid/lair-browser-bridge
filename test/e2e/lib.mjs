@@ -80,6 +80,8 @@ export async function poll(read, timeoutMs, signal, detail) {
 export class ProtocolPeer extends EventEmitter {
   pending = new Map();
   sequence = 0;
+  shares = [];
+  shareError = null;
 
   constructor(socket, secret, onHello) {
     super();
@@ -102,6 +104,11 @@ export class ProtocolPeer extends EventEmitter {
         if (message.method === "hello") {
           this.send({ ...response, ok: true, result: { protocol: 1, appVersion: "e2e-fake" } });
           onHello(this, message.params);
+        } else if (message.method === "share") {
+          // PROTOCOL 2.9: Lair answers {} at once; shareError makes this fake Lair refuse instead.
+          this.shares.push(message.params);
+          this.emit("share", message.params);
+          this.send(this.shareError ? { ...response, ok: false, error: this.shareError } : { ...response, ok: true, result: {} });
         } else {
           this.send({ ...response, ok: false, error: {
             code: "unknown_method", message: "Unknown method",

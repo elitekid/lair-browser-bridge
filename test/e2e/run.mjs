@@ -275,12 +275,14 @@ async function runChecks(context, check) {
     await check("01 hello", () => {
       assert.equal(hello?.protocol, 1);
       assert.equal(hello.fileAccess, true, "압축 안 한 개발판은 파일 URL 접근이 켜져 있어야 함");
-      assert.ok(hello.capabilities?.includes("screencast") && ["document", "activate", "ended", "upload", "select", "fields"].every(c => hello.capabilities.includes(c)), "capability 필요");
+      assert.ok(hello.capabilities?.includes("screencast") && ["document", "activate", "ended", "upload", "select", "fields", "field"].every(c => hello.capabilities.includes(c)), "capability 필요");
       assert.ok(["mac", "win", "linux"].includes(hello.platform), "잘못된 platform");
       const { instanceId, sessionId } = hello.browser ?? {};
       assert.ok(typeof instanceId === "string" && instanceId, "hello.browser.instanceId 는 빈 문자열이 아닌 string 이어야 함");
       assert.ok(typeof sessionId === "string" && sessionId, "hello.browser.sessionId 는 빈 문자열이 아닌 string 이어야 함");
-      return `protocol 1 / ${hello.platform}`;
+      const { name, version, engineVersion } = hello.browser;
+      assert.ok([name, version, engineVersion].every(v => typeof v === "string" && v), "hello.browser.name/version/engineVersion 필요");
+      return `protocol 1 / ${hello.platform} / ${name} ${version} (engine ${engineVersion})`;
     });
 
     await check("02 window.ensure / tabs.list", async () => {
@@ -455,10 +457,282 @@ async function runChecks(context, check) {
     await check("25 tabs.activate races", () => raceCheck(context, tab().tabId));
     await check("26 page.type clear / page.upload", () => fillUploadCheck(context, tab().tabId));
     await check("27 page.read fields / page.select", () => fieldsSelectCheck(context, tab().tabId));
+    await check("28 expectField", () => expectFieldCheck(context, tab().tabId));
+    await check("29 conversation / opener / dialog / console / downloads", () => conversationCheck(context));
+    await check("30 share", () => shareCheck(context));
+    // Last: it swaps context.peer for the reloaded extension's connection.
+    await check("31 extension reload keeps Lair tabs", () => reloadCheck(context, tab().tabId));
   } finally {
     peer.off("tabs.updated", onUpdated);
     peer.off("tabs.removed", onRemoved);
   }
+}
+
+// PROTOCOL 2.4 conversation of a tab, opener inheritance, handed-over tab, dialogs, console and downloads.
+async function conversationCheck(context) {
+  const { peer, origin, signal } = context;
+  const request = (method, params, timeoutMs) => peer.request(method, params, timeoutMs, signal);
+  const listed = async (tabId, params = {}) => (await request("tabs.list", params)).tabs.find((t) => t.tabId === tabId);
+  const opened = [];
+  const dialogs = [];
+  const onDialog = (params) => dialogs.push(params);
+  peer.on("page.dialogOpening", onDialog);
+  try {
+    const { tab } = await request("tabs.open", { url: origin + "/share", background: true, conversation: "conv-a" });
+    opened.push(tab.tabId);
+    assert.equal(tab.conversation, "conv-a", "tabs.open conversation 이 TabInfo 에 없음");
+    const tabId = tab.tabId;
+
+    // A tab the page opens joins the same conversation; a tab opened by hand (no web address) does not.
+    const before = new Set((await request("tabs.list")).tabs.map((t) => t.tabId));
+    await request("page.evaluate", { tabId, expression: "window.open('/form', '_blank'); 1" });
+    const child = await poll(async () => (await request("tabs.list")).tabs
+      .find((t) => !before.has(t.tabId) && t.url.includes("/form")), 5000, signal, "window.open 으로 연 탭이 목록에 없음");
+    opened.push(child.tabId);
+    const inherited = await poll(async () => {
+      const t = await listed(child.tabId);
+      return t?.conversation === "conv-a" && t.lairOwned ? t : null;
+    }, 3000, signal, "window.open 으로 연 탭이 대화를 물려받지 않음").catch(async (error) => {
+      const { cdp, close } = await browserCdp(context);
+      let opener;
+      try {
+        const worker = (await cdp.call("Target.getTargets")).targetInfos
+          .find((info) => info.type === "service_worker" && info.url.startsWith(`chrome-extension://${extensionId()}/`));
+        const { sessionId } = await cdp.call("Target.attachToTarget", { targetId: worker.targetId, flatten: true });
+        opener = (await cdp.call("Runtime.evaluate", { awaitPromise: true, returnByValue: true,
+          expression: `Promise.all([chrome.tabs.get(${child.tabId}), chrome.storage.session.get()]).then(([t, s]) => JSON.stringify({ opener: t.openerTabId, s }))` }, sessionId)).result?.value;
+      } finally { close(); }
+      throw new Error(`${error.message}: parent ${tabId} ${opener}`);
+    });
+    // A link with target=_blank creates its tab with no address yet: it must still join before the match window ends.
+    const known = new Set((await request("tabs.list")).tabs.map((t) => t.tabId));
+    await request("page.evaluate", { tabId, expression:
+      "const a = Object.assign(document.createElement('a'), { href: '/form?blank', target: '_blank' }); document.body.append(a); a.click(); a.remove(); 1" });
+    const blank = await poll(async () => (await request("tabs.list")).tabs.find((t) => !known.has(t.tabId)), 5000, signal, "_blank 링크로 연 탭이 목록에 없음");
+    const seenAt = performance.now();
+    opened.push(blank.tabId);
+    await poll(async () => {
+      const t = await listed(blank.tabId);
+      return t?.conversation === "conv-a" && t.lairOwned ? t : null;
+    }, 3000, signal, "_blank 링크로 연 탭이 대화를 물려받지 않음");
+    const blankMs = Math.round(performance.now() - seenAt);
+    assert.ok(blankMs < 600, `_blank 링크로 연 탭이 ${blankMs}ms 뒤에야 대화를 물려받음`);
+
+    // Handing a user tab to a conversation marks it transferred; detach clears that.
+    const { cdp, close } = await browserCdp(context);
+    let userTab;
+    try {
+      const { targetId } = await cdp.call("Target.createTarget", { url: origin + "/form", background: true });
+      userTab = await poll(async () => (await request("tabs.list")).tabs
+        .find((t) => !before.has(t.tabId) && ![child.tabId, blank.tabId].includes(t.tabId) && t.url.includes("/form")), 5000, signal, "사용자 탭이 목록에 없음");
+      opened.push(userTab.tabId);
+      void targetId;
+    } finally { close(); }
+    assert.equal(userTab.lairOwned, false);
+    await request("tab.attach", { tabId: userTab.tabId, conversation: "conv-b" });
+    const handed = await listed(userTab.tabId);
+    assert.ok(handed.conversation === "conv-b" && handed.transferred === true, "tab.attach conversation 뒤 transferred 가 아님");
+    // A tab the handed-over tab opens is a user tab too: it comes attached, like its parent, so Lair can use it.
+    const seen = new Set((await request("tabs.list")).tabs.map((t) => t.tabId));
+    await request("page.evaluate", { tabId: userTab.tabId, expression: "window.open('/form?handed', '_blank'); 1" });
+    const handedChild = await poll(async () => {
+      const t = (await request("tabs.list")).tabs.find((t) => !seen.has(t.tabId));
+      if (t && !opened.includes(t.tabId)) opened.push(t.tabId);
+      return t?.conversation === "conv-b" && t.transferred === true && t.attached && !t.lairOwned ? t : null;
+    }, 3000, signal, "넘긴 탭에서 연 탭이 붙은 채 대화를 물려받지 않음");
+    await request("page.read", { tabId: handedChild.tabId });
+    await request("tab.detach", { tabId: userTab.tabId });
+    const released = await listed(userTab.tabId);
+    assert.ok(!released.conversation && !released.transferred, "tab.detach 뒤 넘긴 탭 표시가 남음");
+
+    // alert: event, other commands refuse with dialog_open, page.dialog closes it.
+    await request("page.evaluate", { tabId, expression: "setTimeout(() => alert('e2e-alert'), 50); 1" });
+    const alert = await poll(() => dialogs.find((d) => d.tabId === tabId && d.message === "e2e-alert"), 3000, signal, "page.dialogOpening 미수신");
+    assert.equal(alert.type, "alert");
+    await assert.rejects(request("page.read", { tabId }), { code: "dialog_open" });
+    assert.equal((await listed(tabId)).dialog?.message, "e2e-alert", "tabs.list 에 열린 대화상자가 없음");
+    await request("page.dialog", { tabId, accept: true });
+    // prompt: the answer reaches the page.
+    await request("page.evaluate", { tabId, expression: "setTimeout(() => { window.__answer = prompt('e2e-prompt', 'x'); }, 50); 1" });
+    await poll(() => dialogs.find((d) => d.tabId === tabId && d.message === "e2e-prompt"), 3000, signal, "prompt 대화상자 미수신");
+    await request("page.dialog", { tabId, accept: true, text: "typed answer" });
+    assert.equal((await request("page.evaluate", { tabId, expression: "window.__answer" })).value, "typed answer");
+
+    // Console turns on with the first page.console.
+    await request("page.console", { tabId });
+    await request("page.evaluate", { tabId, expression: "console.log('e2e-console', 7); 1" });
+    const lines = await poll(async () => {
+      const { lines } = await request("page.console", { tabId });
+      return lines.some((line) => line === "log: e2e-console 7") ? lines : null;
+    }, 3000, signal, "page.console 에 로그 줄이 없음");
+
+    // A download started during a turn shows in tabs.list downloadsFor.
+    await request("page.evaluate", { tabId, turnId: "turn-1", expression: "document.querySelector('#download').click(); 1" });
+    const download = await poll(async () => (await listed(tabId, { downloadsFor: "turn-1" }))?.downloads
+      ?.find((d) => d.name === "lair-e2e.txt" && d.state === "completed"), 5000, signal, "downloadsFor 에 내려받기가 없음");
+    assert.deepEqual(Object.keys(download).sort(), ["guid", "name", "state"]);
+    assert.equal((await listed(tabId, { downloadsFor: "other" })).downloads?.length ?? 0, 0);
+    return `물려받기 ${inherited.conversation}(_blank ${blankMs}ms), 넘긴 탭 transferred, alert·prompt, console ${lines.length}줄, 내려받기 ${download.state}`;
+  } finally {
+    peer.off("page.dialogOpening", onDialog);
+    for (const id of opened) await request("tabs.close", { tabId: id }).catch(() => {});
+  }
+}
+
+async function browserCdp(context) {
+  const { url, error } = await context.devTools;
+  if (error) throw error;
+  const cdp = await openCdp(url, context.signal);
+  return { cdp, close: () => cdp.close() };
+}
+
+// PROTOCOL 2.9: the popup page asks the service worker to share, as the menu and the shortcut do.
+async function shareCheck(context) {
+  const { peer, origin, signal } = context;
+  const request = (method, params, timeoutMs) => peer.request(method, params, timeoutMs, signal);
+  const { tab } = await request("tabs.open", { url: origin + "/share", background: false });
+  const tabId = tab.tabId;
+  const { cdp, close } = await browserCdp(context);
+  let popup;
+  try {
+    ({ targetId: popup } = await cdp.call("Target.createTarget", { url: `chrome-extension://${extensionId()}/popup.html`, background: true }));
+    const { sessionId } = await cdp.call("Target.attachToTarget", { targetId: popup, flatten: true });
+    await poll(async () => (await cdp.call("Runtime.evaluate", { expression: "document.readyState", returnByValue: true }, sessionId))
+      .result?.value === "complete", 5000, signal, "팝업 페이지가 열리지 않음");
+    const share = async (ask) => {
+      const mark = peer.shares.length;
+      const { result } = await cdp.call("Runtime.evaluate", { awaitPromise: true, returnByValue: true,
+        expression: `chrome.runtime.sendMessage(${JSON.stringify({ method: "share", tabId, ...ask })})` }, sessionId);
+      const answer = result?.value;
+      return { answer, sent: peer.shares.slice(mark) };
+    };
+    // The browser's own view: Lair's attached flag does not cover a share's temporary attachment.
+    const debuggerOn = async () => (await cdp.call("Runtime.evaluate", { awaitPromise: true, returnByValue: true,
+      expression: `chrome.debugger.getTargets().then((ts) => !!ts.find((t) => t.tabId === ${tabId})?.attached)` }, sessionId)).result?.value;
+
+    await request("page.evaluate", { tabId, expression: "window.__select(); 1" });
+    // The extension attaches only for the share, then lets go of a tab Lair does not hold.
+    await request("tab.detach", { tabId });
+    const selection = await share({ kind: "selection" });
+    assert.deepEqual(selection.answer, { ok: true });
+    const s = selection.sent[0];
+    assert.ok(s && s.kind === "selection" && s.title === "Lair Share" && s.url === origin + "/share", "selection 기본값");
+    for (const part of ["**bold**", `[a link](${origin}/anim)`, "- one", "| A | B |", "```\nlet x = 1;\n```"]) {
+      assert.ok(s.markdown.includes(part), `markdown 에 ${JSON.stringify(part)} 없음: ${JSON.stringify(s.markdown.slice(0, 300))}`);
+    }
+    for (const secret of ["hunter2", "typed-secret", "script-text"]) assert.ok(!s.markdown.includes(secret), `markdown 에 ${secret} 가 들어감`);
+    assert.equal(s.heading, "Section Two");
+    assert.equal((await request("tabs.list")).tabs.find((t) => t.tabId === tabId)?.attached, false, "share 뒤 디버거가 남음");
+    assert.equal(await debuggerOn(), false, "share 뒤 임시 디버거 연결이 남음");
+
+    const link = (await share({ kind: "link", linkUrl: origin + "/anim" })).sent[0];
+    assert.deepEqual(link.link, { url: origin + "/anim", text: "a link" });
+
+    const image = (await share({ kind: "image", srcUrl: origin + "/wide.png" })).sent[0];
+    assert.ok(image?.image, "image 없음");
+    const { mime, width, height, alt, src, data } = image.image;
+    assert.deepEqual({ mime, width, height, alt, src }, { mime: "image/png", width: 1568, height: 784, alt: "Wide test", src: origin + "/wide.png" });
+    assert.equal(Buffer.from(data, "base64").readUInt32BE(16), 1568, "줄인 png 의 실제 폭이 다름");
+
+    const shot = (await share({ kind: "screenshot" })).sent[0];
+    assert.ok(shot?.image?.mime === "image/png" && shot.image.width > 0 && Math.max(shot.image.width, shot.image.height) <= 1568, "screenshot");
+
+    const page = (await share({ kind: "page" })).sent[0];
+    assert.deepEqual(Object.keys(page).sort(), ["kind", "tabId", "title", "url"]);
+
+    peer.shareError = { code: "unknown_method", message: "Unknown method" };
+    const old = await share({ kind: "page" });
+    peer.shareError = null;
+    assert.deepEqual(old.answer, { ok: false, reason: "old_lair" });
+    const blank = await share({ kind: "link" });
+    assert.deepEqual(blank.answer, { ok: false, reason: "empty" });
+    // Two shares at once use one temporary attachment; the later one finishing first must not cut the other off.
+    const both = await Promise.all([share({ kind: "screenshot" }), share({ kind: "image", srcUrl: origin + "/wide.png" })]);
+    assert.deepEqual(both.map((b) => b.answer), [{ ok: true }, { ok: true }], "동시에 보낸 share 가 실패");
+    assert.equal(await debuggerOn(), false, "동시 share 뒤 임시 디버거 연결이 남음");
+    return `selection ${s.markdown.length}자, image ${width}x${height} ${Math.round(data.length * 0.75 / 1024)}KB, screenshot ${shot.image.width}x${shot.image.height}, old_lair·empty`;
+  } finally {
+    if (popup) await cdp.call("Target.closeTarget", { targetId: popup }).catch(() => {});
+    close();
+    await request("tabs.close", { tabId }).catch(() => {});
+  }
+}
+
+// PROTOCOL 2.3 sessionId / 4: reloading the extension (as an update does) must keep the same sessionId and
+// Lair's tabs (lairOwned, attached) as long as the tabs still have the same DevTools target ids.
+async function reloadCheck(context, tabId) {
+  const { origin, signal } = context;
+  const oldPeer = context.peer;
+  const request = (method, params, timeoutMs) => context.peer.request(method, params, timeoutMs, signal);
+  const before = context.hello.browser.sessionId;
+  // Cross-site navigation (127.0.0.1 -> localhost) swaps the renderer process; the target id must stay.
+  const otherSite = origin.replace("127.0.0.1", "localhost");
+  await request("page.navigate", { tabId, url: otherSite + "/form", waitUntil: "load" }, 8000);
+  await request("page.evaluate", { tabId, expression: "1" });
+  const find = (tabs) => tabs.find((t) => t.tabId === tabId);
+  const listed = find((await request("tabs.list", {})).tabs);
+  assert.ok(listed?.lairOwned && listed.attached, "다시 불러오기 전 탭이 lairOwned·attached 여야 함");
+
+  const { url: devToolsUrl, error } = await context.devTools;
+  if (error) throw error;
+  const cdp = await openCdp(devToolsUrl, signal);
+  let targetBefore, targetAfter;
+  try {
+    const pageInfo = async () => (await cdp.call("Target.getTargets")).targetInfos
+      .find((info) => info.type === "page" && info.url.startsWith(otherSite + "/form"));
+    const pageTarget = async () => (await pageInfo())?.targetId;
+    targetBefore = await pageTarget();
+    assert.ok(targetBefore, "DevTools 에서 시험 탭을 찾지 못함");
+    // A --load-extension extension comes back from a reload only in developer mode; otherwise Chrome disables
+    // it as unsupportedDeveloperExtension (measured on CfT 159). Users of the store build never hit this.
+    const { targetId: extensionsPage } = await cdp.call("Target.createTarget", { url: "chrome://extensions" });
+    try {
+      await sleep(1000, undefined, { signal });
+      const { sessionId: page } = await cdp.call("Target.attachToTarget", { targetId: extensionsPage, flatten: true });
+      const set = await cdp.call("Runtime.evaluate", { awaitPromise: true, returnByValue: true,
+        expression: "chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true }).then(() => 'ok')" }, page);
+      assert.equal(set.result?.value, "ok", "개발자 모드를 켜지 못함");
+    } finally {
+      await cdp.call("Target.closeTarget", { targetId: extensionsPage }).catch(() => {});
+    }
+    const worker = (await cdp.call("Target.getTargets")).targetInfos
+      .find((info) => info.type === "service_worker" && info.url.startsWith(`chrome-extension://${extensionId()}/`));
+    assert.ok(worker, "확장 서비스 워커 대상을 찾지 못함");
+    const { sessionId } = await cdp.call("Target.attachToTarget", { targetId: worker.targetId, flatten: true });
+    // The worker dies while answering, so the call may fail; only the new hello counts.
+    await cdp.call("Runtime.evaluate", { expression: "chrome.runtime.reload()" }, sessionId).catch(() => {});
+    const hellos = context.hellos;
+    await poll(() => context.peer !== oldPeer && !context.peer.socket.destroyed, 20000, signal,
+      "확장을 다시 불러온 뒤 20초 안에 새 hello 가 오지 않음").catch(async (e) => {
+      const w = (await cdp.call("Target.getTargets")).targetInfos
+        .find((info) => info.type === "service_worker" && info.url.startsWith(`chrome-extension://${extensionId()}/`));
+      let state = "워커 없음";
+      if (w) {
+        const { sessionId: s2 } = await cdp.call("Target.attachToTarget", { targetId: w.targetId, flatten: true });
+        state = (await cdp.call("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression:
+          "Promise.all([chrome.storage.session.get(), chrome.storage.local.get()]).then(v => JSON.stringify(v))" }, s2)).result?.value;
+      }
+      throw new Error(`${e.message} (새 hello ${context.hellos - hellos}개, 전 연결 ${oldPeer.socket.destroyed ? "끊김" : "살아 있음"}, ${state})`);
+    });
+    targetAfter = await pageTarget();
+    // Nothing re-attaches on its own (no Lair command yet): only the next command attaches the debugger.
+    assert.equal((await pageInfo())?.attached, false, "다시 불러온 뒤 명령 없이 디버거가 붙음");
+  } finally {
+    cdp.close();
+  }
+  assert.equal(targetAfter, targetBefore, "다시 불러오기 뒤 탭의 DevTools 대상 id 가 바뀜");
+  assert.equal(context.hello.browser.sessionId, before, "다시 불러오기 뒤 sessionId 가 바뀜");
+  const after = await poll(async () => {
+    const t = find((await request("tabs.list", {})).tabs);
+    return t?.lairOwned && t.attached ? t : null;
+  }, 5000, signal, "다시 불러오기 뒤 탭이 lairOwned·attached 로 남지 않음");
+  // tab.detach before any command only clears the listing; the next command attaches again.
+  await request("tab.detach", { tabId });
+  assert.equal(find((await request("tabs.list", {})).tabs)?.attached, false, "다시 붙기 전 tab.detach 뒤 attached 가 남음");
+  assert.equal((await request("page.evaluate", { tabId, expression: "location.host" })).value, new URL(otherSite).host);
+  assert.equal(find((await request("tabs.list", {})).tabs)?.attached, true, "명령 뒤 다시 붙지 않음");
+  await request("page.navigate", { tabId, url: origin + "/form", waitUntil: "load" }, 8000);
+  return `sessionId 같음, tabId=${after.tabId} lairOwned·attached 유지, 대상 id 같음(사이트 바뀐 뒤)`;
 }
 
 // PROTOCOL 2.6 AI pointer: events, the stepped walk only while a screencast is open, and whether the
@@ -940,6 +1214,85 @@ async function fieldsSelectCheck(context, tabId) {
   return "autocomplete·type, 숨은 파일 칸 ref·upload·클릭 거절, draggable(대소문자)·multiple, label 이름, select 단일·여러 개·꺼진 option·없음, 이벤트, bad_params·ref_not_found·document_changed";
 }
 
+// PROTOCOL 2.5 expectField on page.type and page.select: match, mismatch at the first check (nothing changes) and
+// right before the input (focus handler changes the type or moves focus; pointer walk changes autocomplete).
+async function expectFieldCheck(context, tabId) {
+  const { peer, origin, signal } = context;
+  const request = (method, params, timeoutMs) => peer.request(method, params, timeoutMs, signal);
+  const evaluate = async (expression) => (await request("page.evaluate", { tabId, expression })).value;
+  await request("page.navigate", { tabId, url: origin + "/expect", waitUntil: "load" }, 8000);
+  const { elements } = await request("page.read", { tabId });
+  const ref = (name) => {
+    const found = elements.find(element => element.name === name);
+    assert.ok(found?.ref, `"${name}" ref 필요`);
+    return found.ref;
+  };
+  const value = (id) => evaluate(`document.querySelector('#${id}').value`);
+  const changed = (response, detail) => {
+    assert.equal(response.error?.code, "field_changed", `${detail}: ${JSON.stringify(response.error ?? response.result)}`);
+    return response.error.data;
+  };
+
+  for (const expectField of ["x", null, [], { type: 1 }, { autocomplete: false }]) {
+    const response = await rawRequest(context, "page.type", { tabId, ref: ref("User"), text: "q", expectField });
+    assert.equal(response.error?.code, "bad_params", `expectField ${JSON.stringify(expectField)}: ${response.error?.code}`);
+  }
+
+  // page.read values sent back as they are, and the same values written differently (case, spaces).
+  const user = elements.find(element => element.name === "User");
+  await request("page.type", { tabId, ref: user.ref, text: "a", clear: true, expectField: { type: user.type, autocomplete: user.autocomplete } });
+  await request("page.type", { tabId, ref: ref("User"), text: "nn", expectField: { type: "TEXT", autocomplete: " Username " } });
+  assert.equal(await value("user"), "ann", "일치하면 입력");
+  await request("page.type", { tabId, ref: ref("Note"), text: "hi", expectField: { type: "", autocomplete: "" } });
+  assert.equal(await evaluate("document.querySelector('#note').textContent"), "hi", "contenteditable 일치");
+  await request("page.type", { tabId, ref: ref("Steal"), text: "", expectField: {} });
+
+  await evaluate("document.activeElement?.blur(); true");
+  let data = changed(await rawRequest(context, "page.type", { tabId, ref: ref("User"), text: "zz", clear: true, expectField: { type: "password" } }), "첫 확인 type");
+  assert.deepEqual(data, { type: "text", autocomplete: "username" }, `첫 확인 data ${JSON.stringify(data)}`);
+  assert.deepEqual([await value("user"), await evaluate("document.activeElement === document.body")], ["ann", true], "첫 확인에서 다르면 지우기·초점도 없음");
+  changed(await rawRequest(context, "page.type", { tabId, ref: ref("User"), text: "zz", expectField: { autocomplete: "" } }), "빈 autocomplete 는 없어야 함");
+
+  data = changed(await rawRequest(context, "page.type", { tabId, ref: ref("Swap"), text: "x", expectField: { type: "email", autocomplete: "email" } }), "초점 뒤 type 바뀜");
+  assert.deepEqual(data, { type: "password", autocomplete: "email" }, `입력 직전 data ${JSON.stringify(data)}`);
+  assert.equal(await value("swap"), "", "입력 직전 확인에서 다르면 글을 넣지 않음");
+  data = changed(await rawRequest(context, "page.type", { tabId, ref: ref("Steal"), text: "y", expectField: { type: "text" } }), "초점 옮겨 감");
+  assert.equal(data.focusMoved, true, `focusMoved ${JSON.stringify(data)}`);
+  assert.deepEqual([await value("steal"), await value("other")], ["", ""], "초점이 옮겨 가면 어느 칸에도 글을 넣지 않음");
+
+  await evaluate("document.querySelector('#user').focus(); true");
+  await request("page.type", { tabId, text: "!", expectField: { type: "text", autocomplete: "username" } });
+  assert.equal(await value("user"), "ann!", "ref 없이 초점 칸 일치");
+  changed(await rawRequest(context, "page.type", { tabId, text: "?", expectField: { type: "email" } }), "ref 없이 초점 칸 불일치");
+  assert.equal(await value("user"), "ann!", "ref 없이 불일치면 그대로");
+
+  changed(await rawRequest(context, "page.select", { tabId, ref: ref("Pick"), values: ["kr"], expectField: { autocomplete: "off" } }), "select 첫 확인");
+  assert.deepEqual(await evaluate("window.__selectEvents"), [], "select 첫 확인에서 다르면 바꾸지 않음");
+  const picked = await request("page.select", { tabId, ref: ref("Pick"), values: ["kr"], expectField: { type: "", autocomplete: "country" } });
+  assert.deepEqual(picked, { selected: ["kr"] }, `select 일치 ${JSON.stringify(picked)}`);
+
+  // Someone watching: the pointer walks to the select (mousemove), and the page changes autocomplete on the way.
+  const stream = new Screencast(peer, tabId, 0);
+  context.stream = stream;
+  try {
+    await stream.start(signal);
+    await request("page.hover", { tabId, x: 5, y: 5 });
+    await evaluate("window.__armed = true; true");
+    data = changed(await rawRequest(context, "page.select", { tabId, ref: ref("Pick"), values: ["us"], expectField: { autocomplete: "country" } }), "select 입력 직전");
+    assert.equal(data.autocomplete, "off", `select 입력 직전 data ${JSON.stringify(data)}`);
+    assert.deepEqual([await value("pick"), await evaluate("window.__selectEvents")], ["kr", ["kr"]], "select 입력 직전 확인에서 다르면 바꾸지 않음");
+    // The select is replaced by a clone (same ref, same autocomplete) on the way: the second check is not that node.
+    await evaluate("window.__armed = false; true");
+    await request("page.hover", { tabId, x: 5, y: 5 });
+    await evaluate("window.__replace = true; true");
+    const replaced = await rawRequest(context, "page.select", { tabId, ref: ref("Pick"), values: ["us"], expectField: { autocomplete: "off" } });
+    assert.equal(replaced.error?.code, "ref_not_found", `복제로 바뀐 select: ${JSON.stringify(replaced.error ?? replaced.result)}`);
+    assert.equal(await evaluate("window.__replace"), false, "포인터 이동 중 교체가 일어나야 함");
+    assert.notEqual(await value("pick"), "us", "바뀐 select 는 고르지 않음");
+  } finally { await stopStream(context); }
+  return "bad_params 5가지, page.read 값 그대로·정리 규칙 일치·contenteditable·빈 객체, 첫 확인 불일치(지우기·초점 없음), 초점 뒤 type 바뀜·초점 옮겨 감, ref 없는 초점 칸, select 첫 확인·일치·포인터 이동 중 바뀜·복제로 교체";
+}
+
 // PROTOCOL 2.6 screencast.ended: replaced and tab_closed come, an explicit screencast.stop sends none.
 async function endedCheck(context, tabId) {
   const { peer, origin, signal } = context;
@@ -1294,6 +1647,11 @@ async function main(options) {
     assert.ok(windows || Buffer.byteLength(socketPath) < 100, "Unix 소켓 경로가 너무 길어. TMPDIR을 짧게 지정해");
     const secret = randomBytes(32).toString("hex");
     const { profile, manifest, manifestPath } = registerHost(temp, report.extensionId, socketPath, secret);
+    // Downloads from the share page go to the test folder, not the user's Downloads.
+    mkdirSync(join(profile, "Default"), { recursive: true });
+    writeFileSync(join(profile, "Default", "Preferences"), JSON.stringify({
+      download: { default_directory: join(temp, "downloads"), prompt_for_download: false, directory_upgrade: true },
+    }));
     if (windows) {
       registryKey = registerWindowsHost(registryVendor(chromePath, options["host-key"]), manifestPath);
       report.registryKey = registryKey;
@@ -1309,6 +1667,7 @@ async function main(options) {
       sockets.add(socket);
       socket.once("close", () => sockets.delete(socket));
       new ProtocolPeer(socket, secret, (peer, hello) => {
+        context.hellos = (context.hellos ?? 0) + 1;
         if (context.peer && !context.peer.socket.destroyed) return;
         context.peer = peer;
         context.hello = report.hello = hello ?? null;

@@ -70,3 +70,9 @@ export function documentMismatch(expect: DocumentExpect, now: DocumentNow): { or
     (expect.expectDocumentId !== undefined && expect.expectDocumentId !== now.documentId);
   return differs ? { origin, documentId: now.documentId } : null;
 }
+
+/** PROTOCOL 2.4: a new tab inherits its opener's conversation only for web addresses ("" = not known yet, as for
+ * window.open() before its first navigation); a browser page such as the new tab page (Ctrl+T can set an opener) does not. */
+export function inheritsOpener(url: string): boolean {
+  return url === "" || /^(https?:|about:blank|data:|blob:)/i.test(url);
+}

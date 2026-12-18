@@ -14,5 +14,18 @@
   "tabsHeading": { "message": "Tabs Lair is using" },
   "tabsEmpty": { "message": "No tabs yet" },
   "badgeLair": { "message": "Lair" },
-  "badgeAttached": { "message": "attached" }
+  "badgeAttached": { "message": "attached" },
+  "menuShareSelection": { "message": "Send selected text to Lair" },
+  "menuShareImage": { "message": "Send image to Lair" },
+  "menuShareLink": { "message": "Send link to Lair" },
+  "menuSharePage": { "message": "Send this page to Lair" },
+  "menuShareScreenshot": { "message": "Send a screenshot of the visible area to Lair" },
+  "commandShare": { "message": "Send the selected text, or this page, to Lair" },
+  "sharePage": { "message": "Send this page" },
+  "shareSent": { "message": "Sent to Lair." },
+  "shareNotConnected": { "message": "Not sent because Lair is not connected. Start Lair." },
+  "shareUnsupported": { "message": "This page or item cannot be sent." },
+  "shareEmpty": { "message": "There is nothing to send." },
+  "shareOldLair": { "message": "This version of Lair cannot receive it. Update Lair." },
+  "shareFailed": { "message": "Could not send it. Try again." }
 }

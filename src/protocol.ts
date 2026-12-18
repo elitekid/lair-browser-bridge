@@ -7,6 +7,10 @@ export const HOST_NAME = "com.lair.browser_bridge";
 export const M = {
   hello: "hello",
   bridgeStatus: "bridge.status",
+  pageDialog: "page.dialog",
+  dialogOpening: "page.dialogOpening",
+  pageConsole: "page.console",
+  share: "share",
   tabsList: "tabs.list",
   tabsOpen: "tabs.open",
   tabsClose: "tabs.close",
@@ -50,6 +54,21 @@ export const M = {
 
 /** Limits and timings from PROTOCOL 2–4. Single source; do not copy these numbers elsewhere. */
 export const LIMITS = {
+  consoleLines: 100, // 2.4 page.console: lines kept per tab
+  windowOpenMatchMs: 1000, // 2.4 conversation of a new tab: how long a Page.windowOpen waits for its tab
+  consoleChars: 1000, // 2.4 page.console: characters per line
+  consoleArgs: 20, // 2.4 page.console: arguments of one console call that are written out
+  windowOpens: 16, // 2.4 conversation of a new tab: Page.windowOpen events kept for matching
+  downloads: 50, // 2.4 TabInfo.downloads: kept per tab
+  shareTimeoutMs: 10_000, // 2.9 Lair answers share at once
+  shareTextMaxChars: 200_000, // 2.9 selection markdown
+  shareHeadingMaxChars: 300,
+  shareLinkTextMaxChars: 500,
+  shareImageMaxSide: 1_568, // 2.9 longer side of image and screenshot
+  shareImageMaxBase64: 5_000_000, // 2.9 base64 characters of image.data; above this it is drawn again as jpeg
+  shareImageFetchMaxBytes: 30_000_000, // largest source image read from the page
+  shareBadgeMs: 3_000, // toolbar badge after a share
+  shareFailureShowMs: 60_000, // the popup shows the last share failure this long
   requestTimeoutMs: 30_000, // 2.1 default response timeout
   timeoutGraceMs: 1_000, // dispatcher backstop past timeoutMs, so handlers with their own deadline answer first
   maxTimerMs: 2_147_483_647, // setTimeout fires at once above this; clamp every computed delay
@@ -83,6 +102,8 @@ export const LIMITS = {
   pointerHighlightMs: 600, // Overlay.highlightRect shown this long in the Chrome window
   pointerMarkPx: 20, // highlight square around a bare x,y target
   pointerCdpTimeoutMs: 1_000, // best-effort Overlay calls must not hold up the action
+  layoutWaitMs: 3_000, // first attach waits this long at most for a tab still 0 px wide (Vivaldi lays new tabs out late)
+  layoutPollMs: 100,
 } as const;
 
 /** Defaults for params (PROTOCOL 2.5, 2.6, 2.8). */
@@ -94,11 +115,12 @@ export const DEFAULTS = {
 
 // "document": documentId in results and expectOrigin/expectDocumentId checks (PROTOCOL 2.5); "activate": tabs.activate and
 // tabs.activated; "ended": screencast.ended; "upload": page.upload; "select": page.select; "fields": type, autocomplete, multiple,
-// draggable and hidden on PageElement (hidden file inputs included). Lair relies on these only when hello lists them (older extensions ignore the fields).
-export const CAPABILITIES = ["tabs", "read", "screenshot", "screencast", "input", "evaluate", "document", "activate", "ended", "upload", "select", "fields"] as const;
+// draggable and hidden on PageElement (hidden file inputs included); "field": expectField on page.type and page.select. Lair relies on these only when hello lists them (older extensions ignore the fields).
+export const CAPABILITIES = ["tabs", "read", "screenshot", "screencast", "input", "evaluate", "document", "activate", "ended", "upload", "select", "fields", "field"] as const;
 
 /** Error codes (PROTOCOL 2.1). Use E.x in code instead of string literals. */
 export const E = {
+  dialogOpen: "dialog_open",
   unknownMethod: "unknown_method",
   badParams: "bad_params",
   noTab: "no_tab",
@@ -111,6 +133,8 @@ export const E = {
   busy: "busy",
   internal: "internal",
   documentChanged: "document_changed",
+  fieldChanged: "field_changed",
+  shareFailed: "share_failed",
 } as const;
 export type ErrorCode = (typeof E)[keyof typeof E];
 
@@ -155,6 +179,9 @@ export type Point = { x: number; y: number };
 
 /** PROTOCOL 2.6 agent.pointer action. */
 export type PointerAction = "move" | "click" | "type" | "scroll" | "press";
+
+/** PROTOCOL 2.5 expectField on page.type and page.select: PageRead type and autocomplete of the target ("" = absent). */
+export type FieldExpect = { type?: string; autocomplete?: string };
 
 export type PageElement = {
   ref: string;
@@ -260,11 +287,29 @@ export type Handlers = {
 export type CreateHandlers = (emit: Emit) => Handlers;
 
 /** chrome.storage.session keys shared with the popup. */
+/** PROTOCOL 2.4 conversation of a tab; transferred: a user tab handed to that conversation. */
+export type TabAssignments = Record<number, { conversation: string; transferred?: boolean }>;
+
+/** PROTOCOL 2.9 share params. */
+export type ShareKind = "selection" | "image" | "link" | "page" | "screenshot";
+export type Share = {
+  kind: ShareKind; tabId: number; url: string; title: string;
+  markdown?: string; heading?: string; truncated?: boolean;
+  link?: { url: string; text: string };
+  image?: { mime: string; data: string; width: number; height: number; alt?: string; src?: string };
+};
+/** Why a share did not reach Lair; the popup shows it (STORE.shareFailure). */
+export type ShareFailure = "not_connected" | "unsupported" | "empty" | "old_lair" | "failed";
+
 export const STORE = {
   /** ConnState */
   status: "status",
   /** { protocol?: number; appVersion?: string; need?: number; lastError?: string } */
   statusDetail: "statusDetail",
+  /** TabAssignments — conversation per tab (PROTOCOL 2.4) */
+  assignments: "assignments",
+  /** { reason: ShareFailure; at: number } — the last share that failed (PROTOCOL 2.9), cleared by the next success */
+  shareFailure: "shareFailure",
   /** number[] — tab ids Lair opened (TabInfo.lairOwned) */
   ownedTabs: "ownedTabs",
   /** number[] — tab ids the debugger is attached to by this extension */
@@ -281,4 +326,7 @@ export const STORE = {
 export const LOCAL_STORE = {
   /** string — random per profile install (hello browser.instanceId, PROTOCOL 2.3) */
   instanceId: "instanceId",
+  /** RunSnapshot (src/compute/run.ts) — sessionId, Lair's tabs with debugger target ids, Lair window id; brought back
+   * after a reload or update of this extension in the same browser run (PROTOCOL 2.3 sessionId, 4) */
+  run: "run",
 } as const;

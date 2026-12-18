@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { accessibleName, autocompleteHint, buildPageRead, inferRole, normalizeText, truncateText } from "../../src/compute/pageRead";
+import { accessibleName, autocompleteHint, buildPageRead, fieldExpectation, inferRole, normalizeText, truncateText } from "../../src/compute/pageRead";
 import type { RawElement } from "../../src/compute/pageRead";
 
 const element: RawElement = {
@@ -97,5 +97,26 @@ describe("page read", () => {
     expect(buildPageRead(raw, { maxChars: 10, includeHidden: true }, signals).elements[1]).toMatchObject({ ref: "e2", hidden: true });
     expect(autocompleteHint("x".repeat(250))).toHaveLength(200);
     expect(autocompleteHint(undefined)).toBeUndefined();
+  });
+});
+
+describe("fieldExpectation", () => {
+  it("normalises given keys by the PageRead rules and skips the check when none is given", () => {
+    expect(fieldExpectation(undefined)).toBeNull();
+    expect(fieldExpectation({})).toBeNull();
+    expect(fieldExpectation({ type: "Password" })).toEqual({ type: "password" });
+    // type is only lower-cased, like PageRead (a page-set " text" is not a plain "text").
+    expect(fieldExpectation({ type: " Text " })).toEqual({ type: " text " });
+    expect(fieldExpectation({ autocomplete: "  Section-A   Username " })).toEqual({ autocomplete: "section-a username" });
+    expect(fieldExpectation({ type: "", autocomplete: "  " })).toEqual({ type: "", autocomplete: "" });
+    expect(fieldExpectation({ autocomplete: "x".repeat(250) })?.autocomplete).toHaveLength(200);
+    // A PageRead value sent back reads the same, also when the 200-character cut ends on a space.
+    const cut = autocompleteHint("x".repeat(199) + " y");
+    expect(cut).toBe("x".repeat(199));
+    expect(fieldExpectation({ autocomplete: cut })?.autocomplete).toBe(cut);
+    // A raw attribute value sent as it is goes through the same steps as the attribute (300-character cut first).
+    const raw = "section-a" + " ".repeat(300) + "username";
+    expect(fieldExpectation({ autocomplete: raw })?.autocomplete).toBe(autocompleteHint(raw.trim().slice(0, 300)));
+    expect(fieldExpectation({ autocomplete: raw })?.autocomplete).toBe("section-a");
   });
 });

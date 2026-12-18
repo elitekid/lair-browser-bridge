@@ -12,6 +12,7 @@ inputs and outputs plain JSON-serialisable data. When a function's name, argumen
 | pageRead.ts | `normalizeText` | string | string |
 | pageRead.ts | `truncateText` | string, maxChars | `{ text, truncated }` |
 | pageRead.ts | `autocompleteHint` | autocomplete attribute string? | lower-case tokens (≤ `LIMITS.nameMaxChars`) or undefined |
+| pageRead.ts | `fieldExpectation` | `{ type?, autocomplete? }` or undefined | normalised `{ type?, autocomplete? }` ("" = absent) or null |
 | pageRead.ts | `buildPageRead` | `RawPage`, `{ maxChars, includeHidden }`, `PageSignals`, status? | `PageRead` without `documentId` (the handler adds it) |
 | signals.ts | `pickHeaders` | headers map or null | picked lower-case headers or null |
 | signals.ts | `isCaptchaUrl` | url | boolean |
@@ -31,7 +32,16 @@ inputs and outputs plain JSON-serialisable data. When a function's name, argumen
 | input.ts | `humanMouseEvent` | `InputMouseParams` | CDP mouse event |
 | input.ts | `clickEvents` | x, y, button, clickCount | CDP mouse events |
 | input.ts | `pointerPath` | from `{x,y}` or null, to `{x,y}`, steps | intermediate points (excludes `to`) |
+| browser.ts | `identifyBrowser` | `BrowserSignals` (brands, fullVersionList?, userAgent, braveApi, vivaldiWindow) | `{ name, version, engineVersion }` (PROTOCOL 2.3) |
 | misc.ts | `backoffMs` | attempt | delay ms |
 | misc.ts | `toTabInfo` | chrome tab fields, attached, lairOwned | `TabInfo` or null |
 | misc.ts | `checkParams` | params, spec | error message or null |
 | misc.ts | `documentMismatch` | `{ expectOrigin?, expectDocumentId? }`, `{ url, documentId }` | `{ origin, documentId }` or null |
+| misc.ts | `inheritsOpener` | new tab url (pendingUrl or url, "" when unknown) | boolean (PROTOCOL 2.4) |
+| share.ts | `cleanUrl` | url | url without user name and password |
+| share.ts | `sniffImage` | first bytes (number[]) | `"image/png" \| "image/jpeg" \| "image/gif" \| "image/webp"` or null |
+| share.ts | `imagePlan` | width, height, source type or null, maxSide? | `{ width, height, encode: "image/png" \| "image/jpeg" \| null }` (PROTOCOL 2.9) |
+| share.ts | `tidyMarkdown` | raw markdown, maxChars? | `{ markdown, truncated }` |
+| share.ts | `oneLine` | text, maxChars | one line of text |
+| run.ts | `runSnapshot` | sessionId, owned ids, attached ids, Lair window id?, live `{ tabId, targetId }[]`, assigned ids? | `RunSnapshot` to keep in local storage |
+| run.ts | `restoreRun` | saved snapshot (any shape), live `{ tabId, targetId }[]` | `{ sessionId, owned, attached, assigned, lairWindowId? }` or null (new browser run) |

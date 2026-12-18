@@ -14,5 +14,18 @@
   "tabsHeading": { "message": "Lair가 쓰는 탭" },
   "tabsEmpty": { "message": "아직 탭이 없습니다" },
   "badgeLair": { "message": "Lair" },
-  "badgeAttached": { "message": "연결됨" }
+  "badgeAttached": { "message": "연결됨" },
+  "menuShareSelection": { "message": "고른 글을 Lair로 보내기" },
+  "menuShareImage": { "message": "이미지를 Lair로 보내기" },
+  "menuShareLink": { "message": "링크를 Lair로 보내기" },
+  "menuSharePage": { "message": "이 페이지를 Lair로 보내기" },
+  "menuShareScreenshot": { "message": "보이는 화면 캡처를 Lair로 보내기" },
+  "commandShare": { "message": "고른 글이나 이 페이지를 Lair로 보내기" },
+  "sharePage": { "message": "이 페이지 보내기" },
+  "shareSent": { "message": "Lair로 보냈습니다." },
+  "shareNotConnected": { "message": "Lair에 연결되어 있지 않아 보내지 못했습니다. Lair를 실행하세요." },
+  "shareUnsupported": { "message": "이 페이지나 항목은 보낼 수 없습니다." },
+  "shareEmpty": { "message": "보낼 내용이 없습니다." },
+  "shareOldLair": { "message": "이 Lair 버전은 받을 수 없습니다. Lair를 업데이트하세요." },
+  "shareFailed": { "message": "보내지 못했습니다. 다시 시도하세요." }
 }

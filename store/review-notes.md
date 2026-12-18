@@ -14,13 +14,14 @@ Lair Browser Bridge is a companion extension for the Lair desktop app (https://l
 Without the Lair app (expected result):
 1. Install the extension and click its toolbar icon.
 2. The popup shows "Install and start Lair" with a "Download Lair" link. This is correct: the native messaging host com.lair.browser_bridge is not registered yet.
-3. In this state the extension attaches to no tab, reads nothing and sends nothing. The debugger, tabs and tabGroups permissions are used only after the Lair app connects.
+3. In this state the extension attaches to no tab, reads nothing and sends nothing. The right-click "Send ... to Lair" items only show a "not connected to Lair" notice in the popup. The debugger, tabs and tabGroups permissions are used only after the Lair app connects.
 
 With the Lair app (optional full test, macOS / Windows / Linux):
 1. Download Lair from https://lair.one/#install and start it. It registers the native messaging host for this extension's ID.
 2. The popup changes to "Connected to Lair".
 3. Ask Lair's AI to open a web page. A separate "Lair" window opens with the tab in a "Lair" tab group, and the browser shows its "is debugging this browser" bar on that tab. That bar is the debugger permission at work (reading the page, screenshots, clicks and typing through the Chrome DevTools Protocol).
 4. Press Cancel on the bar: the tab detaches and Lair is told. Quitting Lair stops all access.
+5. On any web page, select some text, right-click and choose "Send selected text to Lair" (contextMenus permission). Lair receives it and lets you pick the conversation.
 
 No account or login is needed. No content scripts, no host permissions, no remote code; data goes only to the local Lair app (see https://lair.one/browser-bridge/privacy).
 

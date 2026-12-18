@@ -1,17 +1,39 @@
-import type { Emit, Handlers } from "../protocol";
+import type { Emit, Handlers, TabAssignments } from "../protocol";
 import type { EndReason } from "./screencast";
-import { ensureAttached, forget, getTab, onDetach, updateIds } from "../cdp";
-import { toTabInfo } from "../compute/misc";
+import { saveRun } from "../run";
+import { pageState, serialIds, attachSettled, ensureAttached, forget, getTab, onDetach, onEvent, updateIds } from "../cdp";
+import { inheritsOpener, toTabInfo } from "../compute/misc";
 import { BridgeError, E, LIMITS, M, STORE } from "../protocol";
 import { creatingWindow, ensureWindow, groupLairTab, takeInitialTab } from "./window";
 
-async function flags() {
-  const stored = await chrome.storage.session.get([STORE.ownedTabs, STORE.attachedTabs]);
+type Assignment = TabAssignments[number];
+function assign(id: number, value?: Assignment, onlyTransferred = false) {
+  return serialIds(async () => {
+    const stored = await chrome.storage.session.get(STORE.assignments);
+    const entries: TabAssignments = (stored[STORE.assignments] as TabAssignments | undefined) ?? {};
+    if (onlyTransferred && !entries[id]?.transferred) return;
+    if (value) entries[id] = value;
+    else if (entries[id]) delete entries[id];
+    else return;
+    await chrome.storage.session.set({ [STORE.assignments]: entries });
+  });
+}
+
+async function flags(downloadsFor?: string) {
+  const stored = await chrome.storage.session.get([STORE.ownedTabs, STORE.attachedTabs, STORE.assignments]);
   const attached = stored[STORE.attachedTabs];
   const owned = stored[STORE.ownedTabs];
   // Forward the full tab, including pendingUrl when navigation has yet to commit.
-  return (tab: chrome.tabs.Tab) => toTabInfo(tab, Array.isArray(attached) && attached.includes(tab.id),
-    Array.isArray(owned) && owned.includes(tab.id));
+  return (tab: chrome.tabs.Tab) => {
+    const info = toTabInfo(tab, Array.isArray(attached) && attached.includes(tab.id),
+      Array.isArray(owned) && owned.includes(tab.id));
+    if (!info) return null;
+    const assignment: Assignment | undefined = (stored[STORE.assignments] as TabAssignments | undefined)?.[info.tabId];
+    const state = pageState(info.tabId);
+    const downloads = downloadsFor ? state?.downloads?.filter(item => item.turnId === downloadsFor)
+      .map(({ guid, name, state }) => ({ guid, name, state })) : undefined;
+    return { ...info, ...assignment, dialog: state?.dialog, downloads };
+  };
 }
 
 function warn(error: unknown) {
@@ -45,7 +67,87 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
       for (const id of openedTabs.splice(0)) lairPending.delete(id);
     }
   }
+  // PROTOCOL 2.4 (conversation of a new tab): a tab a page opened from a Lair tab or a handed-over tab joins that conversation.
+  async function inherit(id: number, parent: number) {
+    await opening;
+    const stored = await chrome.storage.session.get([STORE.assignments, STORE.ownedTabs]);
+    const source = (stored[STORE.assignments] as TabAssignments | undefined)?.[parent];
+    // The child copies the parent: a handed-over user tab's child stays the user's (not lairOwned) in that conversation.
+    const owned = !!(stored[STORE.ownedTabs] as number[] | undefined)?.includes(parent);
+    if (!owned && !source?.transferred) return;
+    // tabs.open or tab.attach may have given the child its own conversation while the parent was being found: that wins.
+    const claimed = await serialIds(async () => {
+      const entries = ((await chrome.storage.session.get(STORE.assignments))[STORE.assignments] as TabAssignments | undefined) ?? {};
+      if (entries[id]) return false;
+      if (!source) return true;
+      entries[id] = { conversation: source.conversation, ...(source.transferred && { transferred: true }) };
+      await chrome.storage.session.set({ [STORE.assignments]: entries });
+      return true;
+    });
+    if (!claimed) return;
+    if (owned) await updateIds(STORE.ownedTabs, id, true);
+    else {
+      // A handed-over tab's child is a user tab Lair cannot attach on its own: attach it like its parent, or let it go.
+      await ensureAttached(id).catch(async error => { warn(error); await assign(id); });
+      await saveRun();
+    }
+    const child = await chrome.tabs.get(id).catch(() => null);
+    if (child) emit(M.tabsUpdated, { tab: (await flags())(child) });
+    else {
+      await assign(id);
+      if (owned) await updateIds(STORE.ownedTabs, id, false);
+    }
+  }
+  // Chrome's openerTabId is the tab that was active when the new tab came, not the page that opened it
+  // (a background Lair tab's window.open names the active tab). Page.windowOpen from an attached tab names the real one.
+  const windowOpens: { parent: number; url: string; at: number }[] = [];
+  const wakers = new Set<() => void>();
+  /** New tabs still waiting for their parent: closing one ends its wait so it does not take another tab's event,
+   * and the address a link's tab gets after onCreated (created with none) is matched at once. */
+  const waiting = new Map<number, { cancel: () => void; address: (url: string) => void }>();
+  onEvent((tabId, method, params) => {
+    if (method !== "Page.windowOpen") return;
+    windowOpens.push({ parent: tabId, url: String(params.url ?? ""), at: Date.now() });
+    if (windowOpens.length > LIMITS.windowOpens) windowOpens.shift();
+    for (const wake of wakers) wake();
+  });
+  // The same address is taken at once; any other only when the wait ends, so a tab still waiting does not take
+  // the event of a tab created after it. Only events from the match window around the tab's creation count.
+  function takeWindowOpen(url: string, anyAddress: boolean, since: number) {
+    while (windowOpens.length && windowOpens[0].at < Date.now() - 2 * LIMITS.windowOpenMatchMs) windowOpens.shift();
+    const fits = (open: { at: number }) => open.at >= since;
+    const exact = url ? windowOpens.findIndex(open => fits(open) && open.url === url) : -1;
+    const index = exact >= 0 ? exact : anyAddress ? windowOpens.findIndex(fits) : -1;
+    return index < 0 ? undefined : windowOpens.splice(index, 1)[0].parent;
+  }
+  function openerOf(tab: chrome.tabs.Tab & { id: number }, url: string): Promise<number | undefined> {
+    const since = Date.now() - LIMITS.windowOpenMatchMs;
+    return new Promise(resolve => {
+      const end = (parent: number | undefined) => {
+        clearTimeout(timer);
+        wakers.delete(wake);
+        waiting.delete(tab.id);
+        resolve(parent);
+      };
+      // No Page.windowOpen: trust openerTabId only when that tab sends no events (not attached by Lair).
+      const done = (parent: number | undefined) =>
+        end(parent ?? (tab.openerTabId !== undefined && !pageState(tab.openerTabId) ? tab.openerTabId : undefined));
+      const wake = () => { const parent = takeWindowOpen(url, false, since); if (parent !== undefined) done(parent); };
+      const timer = setTimeout(() => done(takeWindowOpen(url, true, since)), LIMITS.windowOpenMatchMs);
+      wakers.add(wake);
+      waiting.set(tab.id, {
+        cancel: () => end(undefined),
+        address: next => { if (next && next !== url) { url = next; wake(); } },
+      });
+      wake();
+    });
+  }
   chrome.tabs.onCreated.addListener(tab => {
+    const url = tab.pendingUrl || tab.url || "";
+    if (tab.id !== undefined && (tab.openerTabId !== undefined || windowOpens.length) && inheritsOpener(url)) {
+      const id = tab.id;
+      void openerOf({ ...tab, id }, url).then(parent => parent === undefined || parent === id ? undefined : inherit(id, parent)).catch(warn);
+    }
     // Only the first tab created there during the call is Lair's; later ones are someone else's.
     if (openingIn === undefined || tab.windowId !== openingIn || tab.id === undefined || openedTabs.length) return;
     openedTabs.push(tab.id);
@@ -53,11 +155,18 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
   });
 
   // Closing a tab detaches the debugger first (reason target_closed): report that as the tab closing.
-  onDetach((tabId, reason) => { stop(tabId, reason === "target_closed" ? "tab_closed" : "detached"); emit(M.tabDetached, { tabId, reason }); });
+  onDetach((tabId, reason) => {
+    void assign(tabId, undefined, true).catch(warn);
+    stop(tabId, reason === "target_closed" ? "tab_closed" : "detached");
+    emit(M.tabDetached, { tabId, reason });
+  });
   chrome.tabs.onRemoved.addListener((tabId, { windowId }) => {
     clearActive(windowId, tabId);
+    for (let i = windowOpens.length - 1; i >= 0; i--) if (windowOpens[i].parent === tabId) windowOpens.splice(i, 1);
+    waiting.get(tabId)?.cancel();
     lairPending.delete(tabId);
     stop(tabId, "tab_closed");
+    void assign(tabId).catch(warn);
     void forget(tabId).catch(warn);
     void updateIds(STORE.ownedTabs, tabId, false).catch(warn);
     emit(M.tabsRemoved, { tabId });
@@ -99,17 +208,18 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
       if (id !== undefined && !changedDuringSnapshot?.has(windowId)) activeTabs.set(windowId, id);
     }
   }).catch(warn).finally(() => { changedDuringSnapshot = undefined; });
-  chrome.tabs.onUpdated.addListener((_, change, tab) => {
+  chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+    waiting.get(tabId)?.address(tab.pendingUrl || tab.url || "");
     if (["status", "url", "pendingUrl", "title", "favIconUrl"].some(key => key in change)) {
       void flags().then(info => emit(M.tabsUpdated, { tab: info(tab) })).catch(warn);
     }
   });
   return {
-    [M.tabsList]: async ({ lairOwnedOnly }) => {
-      const info = await flags();
+    [M.tabsList]: async ({ lairOwnedOnly, downloadsFor }) => {
+      const info = await flags(downloadsFor);
       return { tabs: (await chrome.tabs.query({})).map(info).filter(tab => tab && (!lairOwnedOnly || tab.lairOwned)) };
     },
-    [M.tabsOpen]: ({ url, background }) => {
+    [M.tabsOpen]: ({ url, background, conversation }) => {
       const result = opening.then(async () => {
         const { windowId } = await ensureWindow();
         const existing = await chrome.tabs.query({ windowId });
@@ -122,6 +232,7 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
           await chrome.tabs.create({ windowId, url, active: false }) :
           await lairOpens(windowId, () => chrome.tabs.create({ windowId, url, active: true }));
         if (tab?.id === undefined) throw new BridgeError(E.noTab, "Missing tab id");
+        if (conversation) await assign(tab.id, { conversation });
         await updateIds(STORE.ownedTabs, tab.id, true);
         await groupLairTab(windowId, tab.id, tab.groupId);
         return { tab: (await flags())(await getTab(tab.id)) };
@@ -140,12 +251,33 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
       await lairActivates(tabId, () => chrome.tabs.update(tabId, { active: true }));
       return { activated: true };
     },
-    [M.tabAttach]: async ({ tabId }) => { await ensureAttached(tabId); return {}; },
+    [M.tabAttach]: async ({ tabId, conversation }) => {
+      await ensureAttached(tabId);
+      if (conversation === undefined) return {};
+      // PROTOCOL 2.4 (handed-over tab): a user tab handed to this conversation; a Lair tab just changes conversation.
+      const owned = (await chrome.storage.session.get(STORE.ownedTabs))[STORE.ownedTabs];
+      const lairOwned = Array.isArray(owned) && owned.includes(tabId);
+      await assign(tabId, lairOwned ? { conversation } : { conversation, transferred: true });
+      await saveRun();
+      emit(M.tabsUpdated, { tab: (await flags())(await getTab(tabId)) });
+      return {};
+    },
     [M.tabDetach]: async ({ tabId }) => {
       await getTab(tabId);
+      await attachSettled(tabId);
       try { await chrome.debugger.detach({ tabId }); }
-      catch (error) { throw new BridgeError(E.notAttached, String(error).slice(0, LIMITS.errorTextMaxChars)); }
+      catch (error) {
+        // A tab kept attached across a reload of this extension (src/run.ts) is attached again only by its next command.
+        // A tab a handed-over tab opened is in its conversation before any command attached it: let it go all the same.
+        const stored = await chrome.storage.session.get([STORE.attachedTabs, STORE.assignments]);
+        const listed = stored[STORE.attachedTabs];
+        const handedOver = (stored[STORE.assignments] as TabAssignments | undefined)?.[tabId]?.transferred;
+        if (!handedOver && (!Array.isArray(listed) || !listed.includes(tabId))) {
+          throw new BridgeError(E.notAttached, String(error).slice(0, LIMITS.errorTextMaxChars));
+        }
+      }
       stop(tabId, "detached");
+      await assign(tabId, undefined, true);
       await forget(tabId);
       return {};
     },

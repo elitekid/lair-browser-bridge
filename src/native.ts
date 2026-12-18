@@ -3,11 +3,14 @@
 import type { Handlers } from "./protocol";
 import { LOCAL_STORE, STORE } from "./protocol";
 import { backoffMs } from "./compute/misc";
+import { identifyBrowser, type BrowserIdentity } from "./compute/browser";
+import { restoreRunOnce } from "./run";
 import type { ConnState, EvtMsg, Msg, ReqMsg, ResErr, ResOk } from "./protocol";
 import { BridgeError, CAPABILITIES, E, HOST_NAME, LIMITS, M, PROTOCOL_VERSION } from "./protocol";
 
 export const KEEPALIVE_ALARM = "lair-bridge-keepalive";
 const HELLO_ID_PREFIX = "h";
+const REQUEST_ID_PREFIX = "r";
 /** Methods that enforce timeoutMs themselves (src/handlers/page.ts). */
 const OWN_DEADLINE = new Set<string>([M.pageWait, M.pageNavigate]);
 
@@ -18,6 +21,8 @@ type Pending = { resolve: (m: ResOk | ResErr | null) => void; timer: ReturnType<
 let browserIdsOnce: Promise<{ instanceId: string; sessionId: string }> | undefined;
 function browserIds() {
   browserIdsOnce ??= (async () => {
+    // A reload of this extension within the same browser run keeps the sessionId and Lair's tabs (src/run.ts).
+    await restoreRunOnce();
     const pick = async (area: chrome.storage.StorageArea, key: string) => {
       const value = (await area.get(key))[key];
       if (typeof value === "string" && value) return value;
@@ -33,31 +38,31 @@ function browserIds() {
   return browserIdsOnce;
 }
 
-async function detectBrowser(): Promise<{ name: string; version: string }> {
+async function readBrowser(): Promise<{ identity: BrowserIdentity; windows: number }> {
   const uad = (navigator as any).userAgentData as
     | { brands?: { brand: string; version: string }[]; getHighEntropyValues?: (h: string[]) => Promise<any> }
     | undefined;
-  const brands = (uad?.brands ?? []).map((b) => b.brand);
-  let name = "chromium";
-  if (brands.includes("Microsoft Edge")) name = "edge";
-  else if (brands.includes("Brave")) name = "brave";
-  else if (brands.includes("Opera")) name = "opera";
-  else if (brands.includes("Google Chrome")) name = "chrome";
-  if ((navigator as any).brave) name = "brave";
+  const [fullVersionList, windows] = await Promise.all([
+    Promise.resolve().then(() => uad?.getHighEntropyValues?.(["fullVersionList"])).then(v => v?.fullVersionList, () => undefined),
+    chrome.windows.getAll().catch(() => []),
+  ]);
+  const identity = identifyBrowser({
+    brands: (uad?.brands ?? []).map(b => b.brand), fullVersionList, userAgent: navigator.userAgent,
+    braveApi: !!(navigator as any).brave, vivaldiWindow: windows.some(w => "vivExtData" in w),
+  });
+  return { identity, windows: windows.length };
+}
 
-  let version = "";
-  try {
-    const list: { brand: string; version: string }[] | undefined = (await uad?.getHighEntropyValues?.(["fullVersionList"]))
-      ?.fullVersionList;
-    const pick =
-      list?.find((b) => b.brand === "Microsoft Edge" || b.brand === "Google Chrome" || b.brand === "Brave") ??
-      list?.find((b) => b.brand === "Chromium");
-    if (pick) version = pick.version;
-  } catch {
-    /* fall through to UA */
-  }
-  if (!version) version = /Chrome\/([\d.]+)/.exec(navigator.userAgent)?.[1] ?? "0";
-  return { name, version };
+/** PROTOCOL 2.3 browser name and versions. Kept once a window answered (Vivaldi is told apart only by its windows). */
+let browserOnce: Promise<BrowserIdentity> | undefined;
+export function detectBrowser(): Promise<BrowserIdentity> {
+  if (browserOnce) return browserOnce;
+  const run: Promise<BrowserIdentity> = readBrowser().then(({ identity, windows }) => {
+    if (!windows && browserOnce === run) browserOnce = undefined; // no window yet: look again next time
+    return identity;
+  });
+  browserOnce = run;
+  return run;
 }
 
 async function detectPlatform(): Promise<"mac" | "win" | "linux"> {
@@ -88,6 +93,9 @@ export class NativeLink {
     this.send(msg);
   };
 
+  /** Lair answered hello on the current port. */
+  connected = (): boolean => !!this.port && this.status === "connected";
+
   setHandlers(h: Handlers): void {
     this.handlers = h;
   }
@@ -112,6 +120,30 @@ export class NativeLink {
     this.ensure();
     if (this.port && this.status === "connecting") void this.hello();
   }
+
+  /** Extension -> Lair request other than hello (PROTOCOL 2.1, 2.9). Throws BridgeError: the error Lair answered,
+   *  timeout, or not_attached when there is no live link to Lair. */
+  request = async (method: string, params: object, timeoutMs: number): Promise<Record<string, unknown>> => {
+    if (!this.port || this.status !== "connected") throw new BridgeError(E.notAttached, "Lair is not connected");
+    const id = `${REQUEST_ID_PREFIX}${++this.seq}`;
+    const reply = new Promise<ResOk | ResErr | null>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        resolve(null);
+      }, timeoutMs);
+      this.pending.set(id, { resolve, timer });
+    });
+    if (!this.send({ v: 1, type: "req", id, method, params: params as Record<string, unknown> })) {
+      clearTimeout(this.pending.get(id)?.timer);
+      this.pending.delete(id);
+      throw new BridgeError(E.notAttached, "Lair is not connected");
+    }
+    const res = await reply;
+    if (!res && !this.pending.has(id) && this.status !== "connected") throw new BridgeError(E.notAttached, "Lair went away");
+    if (!res) throw new BridgeError(E.timeout, `${method} got no answer`);
+    if (!res.ok) throw new BridgeError(res.error.code, String(res.error.message ?? "").slice(0, LIMITS.errorTextMaxChars));
+    return (res.result ?? {}) as Record<string, unknown>;
+  };
 
   private resetHandlers(): void {
     this.epoch++;

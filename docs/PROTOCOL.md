@@ -4,7 +4,7 @@
 
 - 저장소: `github.com/elitekid/lair-browser-bridge` (공개, TypeScript, Chrome MV3)
 - 확장 쪽 정본: 저장소 `docs/PROTOCOL.md` (이 문서와 같은 내용)
-- 대상: 크롬 계열(Chrome·Edge·Brave·Chromium) × macOS·Windows·Linux. 공개판 기준으로 판단한다.
+- 대상: 크롬 계열(Chrome·Edge·Brave·네이버 웨일·Vivaldi·Chromium) × macOS·Windows·Linux. 공개판 기준으로 판단한다.
 
 ## 0. 원칙
 
@@ -47,9 +47,9 @@ Lair가 첫 실행·업데이트 때 감지된 크롬 계열 브라우저마다 
 
 | OS | 위치 |
 |---|---|
-| macOS | `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`, Edge `~/Library/Application Support/Microsoft Edge/NativeMessagingHosts/`, Brave `~/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts/`, Chromium `~/Library/Application Support/Chromium/NativeMessagingHosts/` |
-| Linux | `~/.config/google-chrome/NativeMessagingHosts/`, `~/.config/microsoft-edge/…`, `~/.config/BraveSoftware/Brave-Browser/…`, `~/.config/chromium/…` |
-| Windows | 매니페스트 파일은 Lair 데이터 폴더에 두고, 레지스트리 `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.lair.browser_bridge`(Edge: `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\…`, Chromium: `HKCU\Software\Chromium\NativeMessagingHosts\…`)의 기본값에 그 파일 경로를 적는다. Brave 는 `BraveSoftware` 키를 읽지 않고 `Google\Chrome`·`Chromium` 키를 읽는다(2026-12-10 Brave 1.100.62 Windows 실측, `BraveSoftware\Brave-Browser` 키만 두면 연결 안 됨). Chrome for Testing 은 `Google\Chrome` 키를 읽는다. |
+| macOS | `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`, Edge `~/Library/Application Support/Microsoft Edge/NativeMessagingHosts/`, Brave `~/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts/`, Chromium `~/Library/Application Support/Chromium/NativeMessagingHosts/`, 웨일 `~/Library/Application Support/Naver/Whale/NativeMessagingHosts/`, Vivaldi `~/Library/Application Support/Vivaldi/NativeMessagingHosts/` |
+| Linux | `~/.config/google-chrome/NativeMessagingHosts/`, `~/.config/microsoft-edge/…`, `~/.config/BraveSoftware/Brave-Browser/…`, `~/.config/chromium/…`, `~/.config/naver-whale/…`, `~/.config/vivaldi/…` |
+| Windows | 매니페스트 파일은 Lair 데이터 폴더에 두고, 레지스트리 `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.lair.browser_bridge`(Edge: `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\…`, Chromium: `HKCU\Software\Chromium\NativeMessagingHosts\…`)의 기본값에 그 파일 경로를 적는다. Brave 는 `BraveSoftware` 키를 읽지 않고 `Google\Chrome`·`Chromium` 키를 읽는다(2026-12-10 Brave 1.100.62 Windows 실측, `BraveSoftware\Brave-Browser` 키만 두면 연결 안 됨). Chrome for Testing 은 `Google\Chrome` 키를 읽는다. 웨일·Vivaldi 도 자기 이름 키(`Naver\Whale`·`Vivaldi`)가 아니라 `Google\Chrome` 키를 읽는다(2026-12-10 웨일 5.41·Vivaldi 8.3 Windows 실측). |
 
 - `path` 는 OS별 실행 진입점. macOS·Linux는 실행 권한 있는 스크립트(`#!/bin/sh` 로 Lair 번들 Electron을 `ELECTRON_RUN_AS_NODE=1` 로 띄워 호스트 JS 실행), Windows는 `.cmd` 또는 작은 exe. 앱 위치가 바뀌면(업데이트·이동) 다시 쓴다. 정확한 방식은 Lair 쪽이 정한다.
 - 확장 ID: 확장 저장소가 키쌍을 만들어 공개키를 `manifest.json` 의 `key` 에 넣어 개발판(압축 풀어 올리기) ID를 고정한다. **개인키는 저장소에 절대 올리지 않는다.** 스토어 등록 뒤 스토어 ID가 정해지면 둘 다 `allowed_origins` 에 둔다. 두 ID는 이 문서 9절에 적는다.
@@ -72,28 +72,30 @@ type Msg =
   | { v: 1; type: "res"; id: string; ok: false; error: { code: ErrorCode; message: string; data?: object } }
   | { v: 1; type: "evt"; method: string; params?: object };
 ```
-- 요청은 어느 쪽이든 보낼 수 있지만 v1에서 명령 요청은 Lair→확장, 이벤트는 주로 확장→Lair.
+- 요청은 어느 쪽이든 보낼 수 있지만 v1에서 명령 요청은 Lair→확장, 이벤트는 주로 확장→Lair. 확장→Lair 요청은 `hello`(2.3)와 `share`(2.9) 둘뿐이다.
 - `id` 는 보낸 쪽이 만드는 고유 문자열. 응답 제한 시간 기본 30초(요청 `params.timeoutMs` 로 바꿈).
 - 모르는 `method` → `error.code = "unknown_method"`. 모르는 필드는 무시한다(앞으로 호환).
 
 ### 2.2 오류 코드
 
-`unknown_method`, `bad_params`, `no_tab`(탭 없음·닫힘), `not_attached`, `attach_failed`(chrome://, 웹스토어 등 디버거 금지 페이지 포함), `ref_not_found`, `timeout`, `navigation_failed`, `cdp_error`(data.cdp 에 원문), `busy`, `internal`, `document_changed`(2.5 실행 직전 확인에서 문서·출처가 기대와 다름, data `{ origin, documentId }` 는 지금 문서 값. 이 코드는 Lair 가 `expect*` 를 보냈을 때만 나온다).
+`unknown_method`, `bad_params`, `no_tab`(탭 없음·닫힘), `not_attached`, `attach_failed`(chrome://, 웹스토어 등 디버거 금지 페이지 포함), `ref_not_found`, `timeout`, `navigation_failed`, `cdp_error`(data.cdp 에 원문), `busy`, `internal`, `document_changed`(2.5 실행 직전 확인에서 문서·출처가 기대와 다름, data `{ origin, documentId }` 는 지금 문서 값. 이 코드는 Lair 가 `expect*` 를 보냈을 때만 나온다), `field_changed`(2.5 `expectField` 확인에서 칸이 기대와 다름, data `{ type, autocomplete, focusMoved? }` 는 지금 칸 값. 이 코드는 Lair 가 `expectField` 를 보냈을 때만 나온다), `dialog_open`(2.4 탭에 alert·confirm·prompt 가 열려 명령을 못 함, data `{ type, message, defaultPrompt? }`), `share_failed`(2.9 Lair 가 `share` 를 받지 못함, message 는 사람용).
 
 ### 2.3 시작 인사
 
 연결되면 확장이 먼저:
 ```json
 {"v":1,"type":"req","id":"h1","method":"hello","params":{
-  "protocol":1,"extensionVersion":"0.1.0","browser":{"name":"chrome","version":"131.0.0.0",
+  "protocol":1,"extensionVersion":"0.1.0","browser":{"name":"chrome","version":"131.0.0.0","engineVersion":"131.0.0.0",
   "instanceId":"<무작위>","sessionId":"<무작위>"},
-  "platform":"mac|win|linux","capabilities":["tabs","read","screenshot","screencast","input","evaluate","document","activate","ended","upload","select","fields"],
+  "platform":"mac|win|linux","capabilities":["tabs","read","screenshot","screencast","input","evaluate","document","activate","ended","upload","select","fields","field"],
   "fileAccess":true}}
 ```
-- `capabilities`: `document`(2.5 `documentId` 결과와 `expect*` 확인), `activate`(2.4 `tabs.activate`·`tabs.activated`), `ended`(2.6 `screencast.ended`), `upload`(2.5 `page.upload`), `select`(2.5 `page.select`), `fields`(2.5 `PageRead` 요소의 `type`·`autocomplete`·`multiple`·`draggable`·`hidden`, 숨은 파일 칸 포함). 이것들은 `protocol` 판을 올리지 않고 더한 것이라, 옛 확장은 `expect*` 를 모르는 필드로 무시하고 그대로 실행하고 `page.upload`·`page.select` 에는 `unknown_method` 를 주며 요소에 새 필드가 없다. `upload` 는 확장에 파일 URL 접근이 허용됐을 때만 넣는다(크롬이 허용 안 된 확장의 `DOM.setFileInputFiles` 를 거절한다. 스토어 설치판은 기본 꺼짐, 압축 안 한 개발판은 기본 켜짐).
+- `capabilities`: `document`(2.5 `documentId` 결과와 `expect*` 확인), `activate`(2.4 `tabs.activate`·`tabs.activated`), `ended`(2.6 `screencast.ended`), `upload`(2.5 `page.upload`), `select`(2.5 `page.select`), `fields`(2.5 `PageRead` 요소의 `type`·`autocomplete`·`multiple`·`draggable`·`hidden`, 숨은 파일 칸 포함), `field`(2.5 `page.type`·`page.select` 의 `expectField` 확인. `field` 가 없는 확장, 예를 들어 `select` 만 있는 판은 `expectField` 를 무시하고 그대로 실행하므로 Lair 는 `field` 가 있을 때만 이 보호에 기댄다). 이것들은 `protocol` 판을 올리지 않고 더한 것이라, 옛 확장은 `expect*`·`expectField` 를 모르는 필드로 무시하고 그대로 실행하고 `page.upload`·`page.select` 에는 `unknown_method` 를 주며 요소에 새 필드가 없다. `upload` 는 확장에 파일 URL 접근이 허용됐을 때만 넣는다(크롬이 허용 안 된 확장의 `DOM.setFileInputFiles` 를 거절한다. 스토어 설치판은 기본 꺼짐, 압축 안 한 개발판은 기본 켜짐).
 - `fileAccess`: 그 허용 여부(`chrome.extension.isAllowedFileSchemeAccess`). `false` 면 Lair 는 '업데이트 필요' 대신 '브라우저 확장 관리 화면의 Lair Browser Bridge 세부정보에서 파일 URL 접근 허용을 켜면 됨' 으로 안내한다. 이 값이 없으면 옛 확장이다. 사용자가 이 설정을 바꾸면 브라우저가 확장을 다시 불러오므로 다음 hello 에 새 값이 온다. Lair 는 hello 에 해당 이름이 있을 때만 그 기능에 기댄다(없으면 `expect*` 로 막힌다고 여기지 않는다).
+- `browser.name`: `chrome`·`edge`·`brave`·`whale`·`vivaldi`·`opera`·`chromium` 중 하나(모르는 크롬 계열은 `chromium`). Lair 는 자유 문자열로 받아 이름을 보여 준다. 웨일은 브랜드 `Whale` 로, Vivaldi 는 `Google Chrome` 브랜드를 흉내 내므로 창 정보의 `vivExtData` 키로 가린다(창이 하나도 없을 때의 hello 는 `chrome` 으로 올 수 있고, 다음 hello 에서 바로잡힌다).
+- `browser.version`: 브라우저 제품 판(Chrome·Edge·Brave·웨일은 자기 판, 예 웨일 `5.41.429.7`). 제품 판을 알려 주지 않는 브라우저(Vivaldi·Chromium·Opera)는 엔진 판과 같다. `browser.engineVersion`: Chromium 엔진 판(`fullVersionList` 의 `Chromium`, 없으면 UA). `protocol` 판을 올리지 않고 더한 필드라 옛 확장 hello 에는 없다.
 - `browser.instanceId`: 이 브라우저 프로필의 이 확장 설치마다 한 번 만든 무작위 값(`chrome.storage.local`). 확장·브라우저를 다시 켜도 같다. 지우거나 다시 설치하면 바뀐다.
-- `browser.sessionId`: 브라우저를 켤 때마다 새로 만드는 무작위 값(`chrome.storage.session`). 서비스 워커가 다시 떠도 같고, 브라우저를 다시 켜면 바뀐다. 확장이 업데이트·다시 불러오기·끄고 켜기 되어도 바뀐다(그때 탭은 그대로라 Lair 가 소유를 버리는 것은 안전한 쪽으로 틀린 것). 크롬 `tabId` 는 같은 `sessionId` 안에서만 같은 탭을 가리킨다(4절 재연결).
+- `browser.sessionId`: 브라우저를 켤 때마다 새로 만드는 무작위 값(`chrome.storage.session`). 서비스 워커가 다시 떠도 같고, 브라우저를 다시 켜면 바뀐다. 확장이 업데이트·다시 불러오기·끄고 켜기 되면 `chrome.storage.session` 이 지워지므로, 확장은 `sessionId`·Lair 가 연 탭·붙인 탭·Lair 창 번호를 탭마다의 디버거 대상 id(`chrome.debugger.getTargets` 의 `id`, 브라우저가 탭마다 만든 무작위 값)와 함께 `chrome.storage.local` 에도 적어 둔다. 확장이 새로 뜰 때 적어 둔 (탭 번호, 대상 id) 가운데 지금도 그대로인 탭이 하나라도 있으면 같은 브라우저 실행으로 보고 같은 `sessionId` 와 그 탭들의 소유·붙임만 되살린다. 옛 확장의 디버거 연결은 이때 끊겨 있으므로, 붙임이 되살아난 탭(`attached:true`)은 그 탭에 대한 다음 명령이 디버거를 다시 붙인다(Lair 가 없을 때 디버거를 붙이지 않고 hello 가 탭을 기다리지 않게). 그 사이 `tab.detach` 는 성공하고, 다시 붙이지 못하면 `tab.detached`(reason `reattach_failed`)를 보낸다. 되살리기를 위한 읽기가 실패하면 적어 둔 것을 지우고 새 값으로 시작한다(전과 같은 안전한 쪽). 맞는 탭이 없으면(브라우저를 다시 켬, 탭을 다 닫음) 새 값을 만든다. 크롬 `tabId` 는 같은 `sessionId` 안에서만 같은 탭을 가리킨다(4절 재연결).
 
 Lair 응답: `{"ok":true,"result":{"protocol":1,"appVersion":"…"}}`. 판 번호가 안 맞으면 Lair가 `ok:false, code:"bad_params", data:{need:<판>}` 를 주고, 양쪽 화면에 "업데이트 필요"를 표시한다.
 
@@ -102,19 +104,44 @@ Lair 응답: `{"ok":true,"result":{"protocol":1,"appVersion":"…"}}`. 판 번�
 탭 표현:
 ```ts
 type TabInfo = { tabId: number; windowId: number; url: string; title: string; active: boolean;
-  attached: boolean; lairOwned: boolean; status: "loading" | "complete"; favIconUrl?: string };
+  attached: boolean; lairOwned: boolean; status: "loading" | "complete"; favIconUrl?: string;
+  conversation?: string; transferred?: boolean;
+  dialog?: { type: string; message: string; defaultPrompt?: string };
+  downloads?: { guid: string; name: string; state: string }[] };
 ```
 
 | method (Lair→확장) | params | result |
 |---|---|---|
-| `tabs.list` | `{ lairOwnedOnly?: boolean }` | `{ tabs: TabInfo[] }` |
-| `tabs.open` | `{ url: string; background?: boolean }` | `{ tab: TabInfo }` — Lair 전용 창(2.8)에 연다 |
+| `tabs.list` | `{ lairOwnedOnly?: boolean; downloadsFor?: string }` | `{ tabs: TabInfo[] }` |
+| `tabs.open` | `{ url: string; background?: boolean; conversation?: string }` | `{ tab: TabInfo }` — Lair 전용 창(2.8)에 연다 |
 | `tabs.close` | `{ tabId }` | `{}` |
 | `tabs.activate` | `{ tabId, by?: "user"\|"agent"(기본 user) }` | `{ activated: boolean }` — 아래 '탭 앞으로 올리기' |
-| `tab.attach` | `{ tabId }` | `{}` — chrome.debugger 붙이기. 사용자 탭도 붙일 수 있다(승인 없음) |
+| `tab.attach` | `{ tabId, conversation?: string }` | `{}` — chrome.debugger 붙이기. 사용자 탭도 붙일 수 있다(승인 없음). 아래 '대화와 탭' |
 | `tab.detach` | `{ tabId }` | `{}` |
+| `page.dialog` | `{ tabId, accept: boolean, text?: string }` | `{}` — 열린 alert·confirm·prompt 에 확인(accept)·취소, prompt 면 `text` 입력 |
+| `page.console` | `{ tabId }` | `{ lines: string[] }` — 아래 '콘솔' |
 
-이벤트(확장→Lair): `tabs.updated {tab}`, `tabs.removed {tabId}`, `tab.detached {tabId, reason}`(사용자가 디버깅 표시줄의 "취소"를 누르면 reason `canceled_by_user`), `tabs.activated {tabId, windowId, previousTabId?, byLair}`.
+이 절의 `conversation`·`transferred`·`dialog`·`downloads`·`page.dialog`·`page.console`·`turnId` 는 판 1 안에서 더한 것이다(옛 확장은 모르는 필드로 무시하고 새 메서드에 `unknown_method` 를 준다).
+
+대화와 탭:
+- `conversation` 은 Lair 가 정한 대화 식별자(확장은 뜻을 모르는 문자열)다. `tabs.open` 에 주면 그 탭을 그 대화 것으로 적는다. 확장은 이 값을 브라우저가 켜져 있는 동안 탭마다 지니고(`TabInfo.conversation`), 확장을 다시 불러오거나 업데이트해도 2.3 의 방법으로 남긴다.
+- 물려받기: Lair 가 연 탭이나 대화로 넘긴 탭에서 페이지가 새 탭을 열면(`window.open`·`target="_blank"`) 새 탭이 부모의 대화와 `lairOwned` 를 물려받고 `tabs.updated` 로 알린다. 넘긴 탭에서 열린 새 탭은 사용자 탭이라 Lair 가 스스로 붙일 수 없으므로 확장이 바로 붙여(`attached:true`, `transferred:true`) 부모와 같은 상태로 알리고, 붙이지 못하면 물려받지 않는다. 새 탭 주소가 브라우저 안쪽 주소(`http`·`https`·`about:blank`·`data`·`blob` 가 아닌 것, 예: 새 탭 화면 `chrome://newtab/`)면 물려받지 않는다. 연 탭은 붙어 있는 부모가 보낸 CDP `Page.windowOpen`(1초 안, 주소가 같은 것 먼저)으로 정한다. 크롬 `openerTabId` 는 연 페이지가 아니라 그때 활성 탭을 가리키므로(배경 탭의 `window.open`) 부모가 붙어 있지 않아 `Page.windowOpen` 을 받을 수 없을 때만 쓴다.
+- 넘긴 탭: `tab.attach` 에 `conversation` 을 주면 사용자 탭을 그 대화로 넘긴 탭(`transferred:true`)으로 적는다. Lair 는 그 대화에만 이 탭을 쓰게 하고, 사용자 탭이라 닫지 않는다. `tab.detach` 나 디버거 분리(사용자가 표시줄의 "취소")면 넘김 표시를 지운다. 대화로 넘기는 흐름은 2.9 `share`(kind `page`)에서 시작한다.
+- `tabs.list` 에 예전 시험판이 보내던 `conversation`·`title` 은 무시한다.
+
+대화상자(alert·confirm·prompt·beforeunload):
+- 붙은 탭에 대화상자가 열리면 확장은 이벤트 `page.dialogOpening { tabId, type, message, defaultPrompt? }`(글은 앞 200자)를 보내고, 닫힐 때까지 `TabInfo.dialog` 에 같은 값을 둔다.
+- 대화상자가 열린 동안 그 탭의 다른 페이지 명령은 바로 `dialog_open` 오류로 끝난다(대화상자 때문에 멈춰 기다리던 명령도 그 오류로 풀린다). Lair 는 `page.dialog` 로 닫은 뒤 다시 부른다. `page.dialog` 는 대화상자를 닫는 데서 끝나고 그 뒤 페이지 실행을 기다리지 않는다.
+
+콘솔:
+- 확장은 탭에 처음 `page.console` 이 올 때 그 탭의 콘솔 받기를 켠다(CDP `Runtime.enable`. 붙일 때마다 켜지 않는 까닭: 페이지가 디버거를 알아채는 대표 신호이고 모든 로그 값이 넘어와 무겁다). 그래서 첫 `page.console` 은 빈 목록일 수 있고, 그 뒤 쌓인 줄(`log: …`, `error: …` 꼴, 한 줄 1000자, 탭마다 최근 100줄)을 직전 읽기 뒤 것만 준다. Lair 는 탭을 쓰기 시작할 때 한 번 불러 두면 된다. 디버거가 떨어졌다 다시 붙으면 다시 켠다.
+
+다운로드:
+- 페이지 명령(`page.*`)에 `turnId`(Lair 의 요청 번호, 문자열)를 함께 보내면 확장은 그 탭에서 그 뒤 시작한 다운로드(CDP `Page.downloadWillBegin`·`Page.downloadProgress`)에 그 값을 적는다. `tabs.list` 에 `downloadsFor: <turnId>` 를 주면 그 값이 적힌 다운로드(탭마다 최근 50개, `state` 는 `inProgress`·`completed`·`canceled`)를 `TabInfo.downloads` 로 준다. 파일 위치는 주지 않는다(브라우저 다운로드 폴더).
+
+창 좌표: `window.ensure` 의 `left`·`top`·`focused`(2.8)는 Lair 가 정한다(Lair 는 작업 영역 오른쪽 절반을 준다). 좌표는 창을 새로 만들 때만 쓴다.
+
+이벤트(확장→Lair): `tabs.updated {tab}`, `tabs.removed {tabId}`, `tab.detached {tabId, reason}`(사용자가 디버깅 표시줄의 "취소"를 누르면 reason `canceled_by_user`, 확장을 다시 불러온 뒤 붙임이 되살아난 탭을 다시 붙이지 못하면 `reattach_failed`), `tabs.activated {tabId, windowId, previousTabId?, byLair}`.
 
 탭 앞으로 올리기(그 창의 활성 탭 바꾸기):
 - 크롬은 창마다 활성 탭 하나만 그린다. 뒤 탭은 화면 스트림이 초당 1장대로 떨어진다(맥 CfT 실측: 보이는 탭 13.4fps, 뒤 탭 1.4fps). 그래서 사람이 보려는 탭은 그 창의 활성 탭이어야 한다.
@@ -135,9 +162,9 @@ type TabInfo = { tabId: number; windowId: number; url: string; title: string; ac
 | `page.read` | `{ tabId, maxChars?: number(기본 40000), includeHidden?: false }` | `PageRead` (아래) |
 | `page.screenshot` | `{ tabId, format?: "jpeg"\|"png"(기본 jpeg), quality?: 0-100(기본 70), fullPage?: false, maxWidth?: 1600 }` | `{ data: base64, format, width, height, documentId }` |
 | `page.click` | `{ tabId, ref?: string, x?: number, y?: number, button?: "left"\|"right"\|"middle", clickCount?: 1 }` | `{}` |
-| `page.type` | `{ tabId, ref?: string, text: string, clear?: boolean }` | `{}` — ref 있으면 그 요소에 초점 후 `Input.insertText`. `clear:true` 는 글 넣기 전에 그 칸의 기존 값을 지운다(아래) |
+| `page.type` | `{ tabId, ref?: string, text: string, clear?: boolean, expectField?: { type?: string, autocomplete?: string } }` | `{}` — ref 있으면 그 요소에 초점 후 `Input.insertText`. `clear:true` 는 글 넣기 전에 그 칸의 기존 값을 지운다(아래) |
 | `page.upload` | `{ tabId, ref: string, files: string[] }` | `{}` — 아래 '파일 올리기' |
-| `page.select` | `{ tabId, ref: string, values: string[] }` | `{ selected: string[] }` — 아래 '목록 고르기' |
+| `page.select` | `{ tabId, ref: string, values: string[], expectField?: { type?: string, autocomplete?: string } }` | `{ selected: string[] }` — 아래 '목록 고르기' |
 | `page.press` | `{ tabId, key: string, modifiers?: ("Alt"\|"Control"\|"Meta"\|"Shift")[] }` | `{}` — 키 이름은 DOM `KeyboardEvent.key` |
 | `page.scroll` | `{ tabId, ref?: string, dx?: number, dy?: number }` | `{}` |
 | `page.hover` | `{ tabId, ref?: string, x?, y? }` | `{}` |
@@ -155,6 +182,14 @@ type TabInfo = { tabId: number; windowId: number; url: string; title: string; ac
 - `page.read`·`page.screenshot`·`page.navigate` 결과에 `documentId: string` 이 붙는다. 그 탭 주 프레임의 지금 문서 표시(CDP 주 프레임 `loaderId`)다. `page.navigate` 는 새 문서면 그 탐색의 `loaderId`, 같은 문서 안 이동이면 지금 값을 준다. 새 문서를 읽으면(탐색·새로고침·리다이렉트) 바뀌고, 같은 문서 안 이동(`pushState`·`#해시`)에는 안 바뀐다. 읽기·찍기 전에 값을 잡으므로 그사이 문서가 바뀌면 다음 확인이 실패하는 쪽으로 틀린다.
 - `page.click`·`page.hover`·`page.scroll`·`page.type`·`page.press`·`page.evaluate`·`page.upload`·`page.select` 는 `expectOrigin?: string`(예 `https://example.com`, 주 프레임 URL 의 origin)·`expectDocumentId?: string` 을 받는다. 주면 확장이 페이지를 바꾸는 첫 단계 직전(ref 위치 잡기·초점·지우기보다 먼저)에 확인하고, AI 포인터 이동(2.6)이 있는 명령은 그 뒤 실제 입력 직전에 한 번 더 확인한다(`page.type` 은 지우기·초점 뒤 글 넣기 직전). 첫 확인에서 다르면 아무것도 하지 않고 `document_changed`. 두 번째 확인에서 다르면 입력은 보내지 않지만 그 전에 한 일(초점 옮기기, `clear:true` 로 지운 것, 포인터 이동의 마우스 이동 이벤트)은 되돌리지 않는다. 확인은 입력을 보내기 직전 한 번이라 여러 단계 입력(보조키 누른 뒤 본키 등) 도중 문서가 바뀌는 것은 막지 못한다. 둘 다 안 주면 확인하지 않는다(추가 비용 없음).
 - Lair 는 승인·판정에 쓴 문서의 `documentId`(또는 승인한 origin)를 보내면 된다. 리다이렉트로 다른 출처에 간 경우도 여기서 걸린다.
+
+실행 직전 칸 확인(`expectField`, hello capabilities `field`, 글·선택이 엉뚱한 칸에 들어가지 않게):
+- `page.type`·`page.select` 는 `expectField?: { type?: string, autocomplete?: string }` 를 받는다. Lair 가 승인·판정에 쓴 `PageRead` 요소의 `type`·`autocomplete` 를 그대로 보내면 된다. 객체가 아니거나 두 값 중 문자열 아닌 것이 있으면 `bad_params`, 다른 키는 무시한다.
+- 비교 규칙은 `PageRead` 와 같다: `type` 은 `input` 요소의 type 문자열을 소문자로(공백은 그대로), 그 밖의 요소이거나 문자열이 아니면 빈 값. `autocomplete` 는 속성을 앞뒤 공백 빼고 300자에서 자른 뒤 연속 공백 하나로 줄인 소문자(`PageRead` 처럼 200자에서 자르고 끝 공백을 뺌), 없으면 빈 값. 보낸 값도 같은 규칙으로 정리해 비교하므로 `PageRead` 값을 그대로 보내면 맞는다. 준 필드만 비교하므로 `PageRead` 에 없던 필드는 빼고 보내고, 빈 문자열은 '그 값이 없어야 함'이다.
+- 대상: ref 가 있으면 그 요소, `page.type` 에 ref 가 없으면 지금 초점 요소(그림자 루트 안까지). ref 없이 초점 요소가 없으면 `field_changed`(값은 빈 문자열).
+- 확인 두 번: 첫 확인은 ref 요소를 찾는 같은 페이지 스크립트 안에서 위치 잡기·초점·지우기보다 먼저 한다. 두 번째는 실제 입력 직전, 두 번째 문서 확인(`expect*`) 바로 뒤에 한다(`page.type` 은 `Input.insertText` 직전, `page.select` 는 고르는 페이지 스크립트 안에서 바꾸기 전). 두 번째 확인은 첫 확인이 본 바로 그 요소여야 한다(같은 ref 를 단 복제·교체 요소는 다른 요소다). `page.type` 은 두 번째 확인에서 초점도 본다: ref 가 있으면 초점이 아직 그 요소(또는 그 안, 그림자 루트 포함)에 있는지, ref 가 없으면 초점 요소가 첫 확인 때와 같은 요소인지.
+- 다르면 `field_changed`, data `{ type, autocomplete }` 는 확인한 요소의 지금 값(없으면 빈 문자열, 각 값은 오류 글 한도에서 자름), 초점이 다른 데로 옮겨 갔으면 `focusMoved: true` 가 붙는다. 첫 확인에서 다르면 아무것도 하지 않는다. 두 번째에서 다르면 글·선택은 보내지 않지만 그 전에 한 일(초점 옮기기, `clear:true` 로 지운 것, 포인터 이동의 마우스 이동 이벤트)은 되돌리지 않는다(문서 확인과 같다). 두 번째 확인에서 ref 요소가 없어졌거나 다른 요소로 바뀌었으면 `ref_not_found`.
+- 남는 틈: `page.type` 의 두 번째 확인과 `Input.insertText` 사이 CDP 왕복 한 번. 이 확인은 페이지가 바뀌어 엉뚱한 칸에 들어가는 것을 막고, 페이지 스크립트가 일부러 속이는 것(확인 표시를 다른 요소로 옮기기)은 막지 못한다(그런 페이지는 입력 뒤 값을 옮길 수도 있다). `expectField` 를 안 주거나 빈 객체면 확인하지 않는다(추가 비용 없음).
 
 `PageRead`:
 ```ts
@@ -243,22 +278,53 @@ Lair는 이 신호를 기존 판정 함수에 넣고, 크롬 탭 결과 앞에�
 
 | method | params | result |
 |---|---|---|
-| `window.ensure` | `{ width?: 1280, height?: 800 }` | `{ windowId }` — Lair 전용 창(일반 창, 초점 안 뺏음, 탭 묶음 "Lair" 색 파랑) 이 없으면 만든다 |
-| `window.show` | `{ windowId }` | `{}` — 최소화 풀기(화면 스트림 끊김 대응) |
+| `window.ensure` | `{ width?: 1280, height?: 800, left?: number, top?: number, focused?: boolean }` | `{ windowId }` — Lair 전용 창(일반 창, 기본 초점 안 뺏음, focused면 기존 창도 복원하고 앞으로, 탭 묶음 "Lair" 색 파랑) 이 없으면 만든다 |
+| `window.show` | `{ windowId }` | `{}` — 최소화 풀기와 창 포커스(화면 스트림 끊김 대응, 사람에게 넘겨받기 때 `tabs.activate {by:"user"}` 다음에 부름) |
 
 - AI 가 여는 탭은 이 전용 창에 연다(사용자 창의 활성 탭을 빼앗지 않게, 숨은 탭 그리기 멈춤 피하려고). 전용 창 탭은 탭 묶음 "Lair" 에 넣는다.
 - 사용자 탭을 붙인 경우 그 탭은 그 자리에 둔다.
 
+### 2.9 Lair 대화로 보내기(확장→Lair)
+
+사람이 크롬에서 고른 것을 Lair 대화로 보낸다. 확장은 모아서 보내기만 하고, 어느 대화로 보낼지 고르기·입력창에 넣기(바로 실행하지 않음)·큰 글을 파일로 바꾸기는 Lair 가 한다.
+
+| method (확장→Lair, 요청) | params | result |
+|---|---|---|
+| `share` | `Share` | `{}` |
+
+```ts
+type Share = {
+  kind: "selection" | "image" | "link" | "page" | "screenshot";
+  tabId: number; url: string; title: string;      // 보낸 탭. url 에서 사용자 정보(user:pass@)는 지운다
+  markdown?: string;                              // selection: 고른 부분을 마크다운으로(최대 200000자)
+  heading?: string;                               // selection: 고른 곳 앞의 가장 가까운 제목(h1~h6) 한 줄
+  truncated?: boolean;                            // markdown 을 자름
+  link?: { url: string; text: string };           // link: 링크 주소와 글
+  image?: { mime: string; data: string;           // image·screenshot: 파일 내용 base64
+    width: number; height: number; alt?: string; src?: string };  // src: 원래 이미지 주소(data: 면 없음)
+};
+```
+
+- 들어오는 곳: 페이지 오른쪽 클릭 메뉴(고른 글·이미지·링크·이 페이지·보이는 화면 캡처 보내기. 크롬이 확장 이름 아래로 묶는다), 단축키(기본 `Alt+Shift+L`, 고른 글이 있으면 selection, 없으면 page), 팝업 "이 페이지 보내기" 버튼(page). 메뉴는 `http`·`https` 페이지에만 보인다.
+- selection: 고른 부분을 제목·문단·목록·표·링크·강조·코드 블록을 살린 마크다운으로 바꾼다. 입력칸·글상자·선택 상자의 값과 비밀번호 칸은 넣지 않고, 스크립트·스타일은 뺀다. 고른 곳이 하위 프레임 안이라 읽지 못하면 브라우저가 준 고른 글(서식 없음)을 보낸다. Lair 는 약 2만 자가 넘으면 파일로 붙인다.
+- image: 이미지 파일 그 자체. 페이지가 이미 받은 것을 쓰고(CDP `Page.getResourceContent`), 없으면 그 페이지 권한으로 다시 받는다. 긴 변이 1568px 를 넘으면 그 안으로 줄이고, 줄였거나 `png`·`jpeg`·`gif`·`webp` 가 아니면 `png`(원본이 `jpeg` 면 `jpeg`)로 다시 만든다. `image.data`(base64) 는 500만 자(파일 약 3.75MB)를 넘지 않는다. 원본이나 다시 만든 파일이 넘으면 `jpeg`(품질 0.85, 그래도 넘으면 0.7)로 다시 만들고, 그래도 넘으면 보내지 않는다(팝업에 실패). screenshot 도 같다. `alt` 는 그 이미지 요소의 대체 글(찾으면). SVG 처럼 그림으로 풀 수 없는 것은 보내지 못한다.
+- link: 링크 주소와 그 링크 글.
+- page: 본문은 보내지 않고 제목·주소만 보낸다. Lair 는 대화를 정한 뒤 `tab.attach { tabId, conversation }`(2.4)으로 그 탭을 그 대화로 넘긴다.
+- screenshot: 지금 보이는 화면(`Page.captureScreenshot` png)을 image 와 같은 규칙으로 줄여 보낸다.
+- 쿠키·저장된 비밀번호·비밀번호 칸 값은 어느 kind 로도 보내지 않는다.
+- selection·image·link·screenshot 은 페이지를 읽으려고 그 탭에 디버거를 잠깐 붙였다 뗀다(이미 붙어 있으면 그대로 쓴다). 그동안 크롬 "디버깅 중" 표시줄이 잠깐 보인다.
+- Lair 는 고른 대화의 입력창에 넣은 뒤 `{}` 로 답한다. 사람의 선택은 기다리지 않고, 확장의 제한 10초 안에 답한다(Lair 는 8.5초 안에 끝내지 못하면 9초 안에 `share_failed`, 늦게 열린 대화에는 넣지 않음). Lair 가 받거나 넣지 못하면 `share_failed`(message 는 사람용)로 답한다. 확장은 오류 코드로만 가르고 message 는 읽지 않는다. 연결이 없거나(Lair 꺼짐 등) 답이 `share_failed`·`unknown_method`(옛 Lair)·그 밖의 오류·시간 초과면 확장은 팝업을 열어(안 되면 툴바 아이콘 표시) 까닭을 보인다. 보낸 내용은 확장에 남기지 않는다.
+
 ## 3. 권한(확장 manifest)
 
-`"permissions": ["debugger", "nativeMessaging", "tabs", "tabGroups", "storage", "alarms"]`. `host_permissions`·`content_scripts`·`externally_connectable` 없음(CDP 로 다 한다). `chrome.debugger` 를 붙이면 크롬이 "디버깅 중" 표시줄을 띄운다 — 크롬이 강제하는 것이라 끌 수 없고, 사용자가 "취소"를 누르면 `tab.detached` 이벤트로 알린다.
+`"permissions": ["debugger", "nativeMessaging", "tabs", "tabGroups", "storage", "alarms", "contextMenus"]`, 단축키용 `commands` 항목(권한 아님). `host_permissions`·`content_scripts`·`externally_connectable` 없음(CDP 로 다 한다). `contextMenus` 는 2.9 오른쪽 클릭 메뉴용이고 설치 때 경고가 없다. `chrome.debugger` 를 붙이면 크롬이 "디버깅 중" 표시줄을 띄운다 — 크롬이 강제하는 것이라 끌 수 없고, 사용자가 "취소"를 누르면 `tab.detached` 이벤트로 알린다.
 
 ## 4. 연결 상태·재연결
 
 - 확장: 시작·설치·`alarms`(1분)마다 연결 확인. 끊기면 1, 2, 4, 8 … 최대 30초 간격으로 다시 `connectNative`. `chrome.runtime.lastError` 가 "Specified native messaging host not found" 면 상태 `host_missing`(Lair 미설치·미등록) 으로 두고 확장 팝업에 "Lair를 설치하고 실행하세요" 와 내려받기 링크를 보인다.
-- 확장 팝업(툴바 아이콘): 상태 `connected / app_not_running / host_missing / update_needed`, Lair 가 잡은 탭 목록. 버튼 없음(필요 없으면).
+- 확장 팝업(툴바 아이콘): 상태 `connected / app_not_running / host_missing / update_needed`, Lair 가 잡은 탭 목록, 2.9 "이 페이지 보내기" 버튼과 마지막 보내기 실패 까닭.
 - Lair: 상태 `connected / extension_missing / app_only`(호스트는 있는데 확장이 안 붙음) 를 브라우저 칸·설정에 표시. 확장 없으면 설치 안내(스토어 링크, 스토어 전엔 개발판 설치 방법).
-- 재연결 뒤 탭 되찾기: 연결이 끊겼다 다시 붙으면(서비스 워커 재시작, 호스트·앱 재시작) Lair 는 hello 의 `browser.instanceId` 로 같은 브라우저 프로필인지 알고, `browser.sessionId` 가 전과 같으면 전에 잡은 `tabId`·소유(대화별 탭)를 그대로 되살린다(`tabs.list` 로 아직 있는지 확인). `sessionId` 가 다르면 브라우저가 다시 켜졌거나 확장이 다시 불러와진 것이라(2.3) 전 `tabId` 는 다른 탭일 수 있으므로 전 소유를 모두 버린다. 화면 스트림은 어느 경우든 새로 연다(2.6). 확장 쪽 `lairOwned`(Lair 가 연 탭 표시)는 브라우저가 켜져 있는 동안만 유지된다.
+- 재연결 뒤 탭 되찾기: 연결이 끊겼다 다시 붙으면(서비스 워커 재시작, 호스트·앱 재시작) Lair 는 hello 의 `browser.instanceId` 로 같은 브라우저 프로필인지 알고, `browser.sessionId` 가 전과 같으면 전에 잡은 `tabId`·소유(대화별 탭)를 그대로 되살린다(`tabs.list` 로 아직 있는지 확인). `sessionId` 가 다르면 브라우저가 다시 켜졌거나 Lair 탭이 하나도 남지 않은 채 확장이 다시 불러와진 것이라(2.3) 전 `tabId` 는 다른 탭일 수 있으므로 전 소유를 모두 버린다. 화면 스트림은 어느 경우든 새로 연다(2.6). 확장 쪽 `lairOwned`(Lair 가 연 탭 표시)와 붙임은 브라우저가 켜져 있는 동안 유지되고, 확장을 다시 불러오거나 업데이트해도 2.3 의 방법으로 남는다.
 - 연결된 크롬이 여러 개(크롬+엣지 등)면 각 연결을 `browserId` 로 구분하고(같은 브라우저가 다시 붙을 때 같은 값이 되게 `browser.instanceId` 를 쓰는 것을 권함), Lair 는 연결마다 탭 목록을 따로 가진다. v1 첫 묶음은 하나만 있어도 된다.
 
 ## 5. Lair 쪽 기능(요약 — 자세한 건 Lair 저장소가 정함)
@@ -288,14 +354,14 @@ Lair는 이 신호를 기존 판정 함수에 넣고, 크롬 탭 결과 앞에�
 
 ## 8. 판 관리
 
-- 이 문서 판 = `protocol: 1`. 필드 추가(무시 가능)는 판을 안 올린다. 뜻이 바뀌거나 필수 필드가 생기면 올린다.
+- 이 문서 판 = `protocol: 1`. 필드 추가(무시 가능)는 판을 안 올린다. 뜻이 바뀌거나 필수 필드가 생기면 올린다. 받는 쪽이 이미 처리하는 경우의 범위만 바꾸는 것(예: `sessionId` 가 바뀌는 경우가 줄어듦, `tab.detached` 의 새 reason 값)은 뜻이 바뀐 것으로 보지 않고 판을 안 올린다.
 - 양쪽이 이 문서와 다르게 만들어야 할 사정이 생기면, 고치기 전에 상대 쪽(Lair 저장소·이 저장소)에 알리고 문서를 먼저 고친다.
 
 ## 9. 정해지면 채울 값
 
 - 개발판 확장 ID: `jkpjkanbkakbokpgcodgcnpjcebhiaen` (저장소 `static/manifest.json` 의 `key` 로 고정. 확인: `npm run extension-id`). `allowed_origins` 에 `chrome-extension://jkpjkanbkakbokpgcodgcnpjcebhiaen/`
 - 스토어 확장 ID(2026-12-10 초안 등록으로 받음, 심사 전이라 공개 페이지는 아직 없음):
-  - 크롬 웹스토어(Chrome·Brave·Chromium·네이버 웨일이 여기서 설치): `kcchknnonmbecahnfaagciofpcgfljkh` → `chrome-extension://kcchknnonmbecahnfaagciofpcgfljkh/`
+  - 크롬 웹스토어(Chrome·Brave·Chromium·네이버 웨일·Vivaldi 가 여기서 설치): `kcchknnonmbecahnfaagciofpcgfljkh` → `chrome-extension://kcchknnonmbecahnfaagciofpcgfljkh/`
   - Microsoft Edge Add-ons(CRX ID): `kfmkbmkhaoepedjfbgoedaeohipnkmfn` → `chrome-extension://kfmkbmkhaoepedjfbgoedaeohipnkmfn/` (Store ID `0RDCKFNXN46T`)
   - 호스트 매니페스트 `allowed_origins` 에는 개발판·크롬 스토어·엣지 세 ID 를 모두 넣는다(브라우저마다 같은 매니페스트를 써도 된다).
 - 호스트 실행 파일 경로 규칙: (Lair 쪽이 적음)

@@ -1,14 +1,15 @@
-import type { Handlers } from "../protocol";
+import type { FieldExpect, Handlers } from "../protocol";
 import type { Pointer, PointerTarget } from "./pointer";
-import { documentId as cachedDocument, ensureAttached, send, network, onEvent } from "../cdp";
+import { documentId as cachedDocument, ensureAttached, send, network, onEvent, untilDialog } from "../cdp";
 import { screenshotPlan } from "../compute/frame";
 import { clickEvents, pressEvents } from "../compute/input";
-import { buildPageRead } from "../compute/pageRead";
+import { buildPageRead, fieldExpectation } from "../compute/pageRead";
 import { documentMismatch } from "../compute/misc";
 import { buildSignals } from "../compute/signals";
 import { collectPage } from "../injected/collectPage";
 import { collectSignals } from "../injected/collectSignals";
 import { BridgeError, DEFAULTS, E, LIMITS, M } from "../protocol";
+import { detectBrowser } from "../native";
 
 type Params = Record<string, any>;
 type Navigation = { frameId: string; loaderId?: string; errorText?: string };
@@ -114,11 +115,14 @@ function plainValue(result: Record<string, any>) {
   return result.value;
 }
 
-function invoke<A, R>(id: number, fn: (arg: A) => R, arg: A, timeoutMs?: number): Promise<R> {
+export function invoke<A, R>(id: number, fn: (arg: A) => R, arg: A, timeoutMs?: number): Promise<R> {
   return evaluate(id, "(" + fn.toString() + ")(" + JSON.stringify(arg) + ")", true, timeoutMs);
 }
 
-function elementAction(p: { ref?: string; action: string; clear?: boolean; files?: number; values?: string[] }) {
+type ElementAction = { ref?: string; action: string; clear?: boolean; files?: number; values?: string[];
+  field?: FieldExpect; fieldMax?: [number, number]; fieldToken?: string };
+
+function elementAction(p: ElementAction, gate?: (el: HTMLElement, p: ElementAction) => unknown) {
   function find(root: ShadowRoot | Document): HTMLElement | null {
     const el = root.querySelector<HTMLElement>('[data-lair-ref="' + CSS.escape(p.ref!) + '"]');
     if (el) return el;
@@ -133,6 +137,10 @@ function elementAction(p: { ref?: string; action: string; clear?: boolean; files
   let el = p.ref === undefined ? document.activeElement as HTMLElement | null : find(document);
   while (p.ref === undefined && el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement as HTMLElement;
   if (!el) return null;
+  if (gate) {
+    const gated = gate(el, p);
+    if (gated !== undefined) return gated as never;
+  }
   // page.upload evaluates this by reference (not by value), so the element itself goes back as a CDP object.
   // localName, not instanceof: an input made in another same-origin frame and moved here is still a field.
   const field = (el.localName === "input" || el.localName === "textarea") && el.namespaceURI === "http://www.w3.org/1999/xhtml" ?
@@ -207,6 +215,85 @@ function elementAction(p: { ref?: string; action: string; clear?: boolean; files
   };
 }
 
+/**
+ * PROTOCOL 2.5 expectField, run in the page by elementAction right after it finds the element and before it changes
+ * anything. Only sent along when Lair gave expectField. Returns undefined when the action may go on. The first check
+ * ("type", "selectable") tags the element with the request's token (kept next to other requests' tokens, so overlapping
+ * requests on one element do not undo each other); the second ("field", "select") needs that very node and takes the
+ * token off: a replacement, even a clone carrying the same ref, gives null (ref_not_found). This guards against a page
+ * that changes under the action, not one that forges the tag on purpose (such a page can move the input afterwards anyway). Values follow PageRead (collectPage + autocompleteHint), "" when absent.
+ */
+function fieldGate(el: HTMLElement, p: ElementAction): unknown {
+  const mark = Symbol.for("lair-bridge-field");
+  const tagged = el as HTMLElement & Record<symbol, unknown>;
+  const tokens = typeof tagged[mark] === "string" ? tagged[mark] as string : "";
+  const token = " " + p.fieldToken;
+  const second = p.action === "field" || p.action === "select";
+  const seen = tokens.includes(token);
+  if (second && seen) tagged[mark] = tokens.replace(token, "");
+  if (second && p.ref !== undefined && !seen) return null;
+  const [rawMax, max] = p.fieldMax!;
+  let auto = (el.getAttribute("autocomplete") ?? "").trim().slice(0, rawMax).replace(/\s+/g, " ").trim().toLowerCase();
+  if (auto.length > max) {
+    auto = auto.slice(0, /[\ud800-\udbff]/.test(auto[max - 1]) && /[\udc00-\udfff]/.test(auto[max]) ? max - 1 : max).trimEnd();
+  }
+  const type: unknown = (el as HTMLInputElement).type;
+  const now = { type: el.localName === "input" && typeof type === "string" ? type.toLowerCase() : "", autocomplete: auto };
+  // "field" (page.type, right before the text goes in): focus must still be on the ref element or inside it, or
+  // without a ref on the element the first check saw. nodeType, not instanceof: nodes moved in from another frame count too.
+  let focusMoved = false;
+  if (p.action === "field" && p.ref === undefined) focusMoved = !seen;
+  else if (p.action === "field") {
+    let node: Node | null = document.activeElement;
+    while (node?.nodeType === 1 && (node as Element).shadowRoot?.activeElement) node = (node as Element).shadowRoot!.activeElement;
+    while (node && node !== el) node = node.parentNode ?? (node.nodeType === 11 ? (node as ShadowRoot).host ?? null : null);
+    focusMoved = node !== el;
+  }
+  if (focusMoved || (p.field!.type !== undefined && p.field!.type !== now.type) ||
+    (p.field!.autocomplete !== undefined && p.field!.autocomplete !== now.autocomplete)) {
+    return { changed: { ...now, ...(focusMoved && { focusMoved: true }) } };
+  }
+  if (!second) tagged[mark] = tokens + token;
+  return p.action === "field" ? true : undefined;
+}
+
+/** elementAction, with fieldGate only when the call carries an expectation (no extra script otherwise). */
+function invokeElement<R>(id: number, p: ElementAction): Promise<R> {
+  return evaluate(id, "(" + elementAction.toString() + ")(" + JSON.stringify(p) + (p.field ? "," + fieldGate.toString() : "") + ")");
+}
+
+/** PROTOCOL 2.5 expectField: the normalised expectation for elementAction, or nothing when no field is given (no cost). */
+function fieldParams(p: Params): Pick<ElementAction, "field" | "fieldMax" | "fieldToken"> {
+  const field = fieldExpectation(p.expectField);
+  return field ? { field, fieldMax: [LIMITS.readElementTextMax, LIMITS.nameMaxChars], fieldToken: crypto.randomUUID() } : {};
+}
+
+/** An expectField mismatch (fieldGate's { changed }) becomes field_changed; page values are cut for the error (AGENTS.md security). */
+function fieldCheck(result: unknown) {
+  if (result && typeof result === "object" && "changed" in result) {
+    const data = Object.fromEntries(Object.entries((result as { changed: Record<string, unknown> }).changed)
+      .map(([key, value]) => [key, typeof value === "string" ? value.slice(0, LIMITS.errorTextMaxChars) : value]));
+    throw new BridgeError(E.fieldChanged, "Field changed before the action", data);
+  }
+}
+
+/** page.type without a ref and with expectField, when there is no focused element to check. */
+function noField(focusMoved: boolean) {
+  return new BridgeError(E.fieldChanged, "No focused field", { type: "", autocomplete: "", ...(focusMoved && { focusMoved: true }) });
+}
+
+/**
+ * Vivaldi hosts each tab in a guest view that drops CDP key and text input until it has seen a mouse press. A press
+ * with no button gives it that focus without a click on the page (no mousedown or click reaches page scripts).
+ * Other browsers and a page that already has focus are left alone.
+ */
+async function keyboardFocus(tabId: number, at: PointerTarget | null | undefined) {
+  if ((await detectBrowser()).name !== "vivaldi" || await evaluate(tabId, "document.hasFocus()")) return;
+  const point = { x: at?.x ?? 1, y: at?.y ?? 1, button: "none", buttons: 0, clickCount: 0 };
+  await send(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", ...point });
+  await send(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", ...point });
+}
+
 async function position(p: Params): Promise<PointerTarget> {
   if (p.ref === undefined) {
     if (p.x !== undefined && p.y !== undefined) return { x: p.x, y: p.y };
@@ -267,7 +354,7 @@ async function navigate({ tabId, url, waitUntil = "load", timeoutMs = LIMITS.req
         throw new BridgeError(E.navigationFailed, result.errorText.slice(0, LIMITS.errorTextMaxChars));
       }
       if (result.loaderId && waitUntil !== "none" && !earlyEvents.has(JSON.stringify([result.frameId, result.loaderId]))) {
-        await loaded;
+        await untilDialog(tabId, loaded);
       }
       if (!remaining()) throw pageTimeout();
       const net = network(tabId, result.loaderId);
@@ -365,11 +452,21 @@ export function pageMethods(pointer: Pointer): Handlers["methods"] {
     },
     [M.pageType]: async p => {
       await checkDocument(p);
-      const target = await invoke(p.tabId, elementAction, { ref: p.ref, action: "type", clear: p.clear });
+      const field = fieldParams(p);
+      const target = await invokeElement<PointerTarget | null>(p.tabId, { ref: p.ref, action: "type", clear: p.clear, ...field });
       if (p.ref !== undefined && !target) throw new BridgeError(E.refNotFound, p.ref.slice(0, LIMITS.errorTextMaxChars));
+      if (field.field && !target) throw noField(false);
+      fieldCheck(target);
       if (target) await pointer.before(p.tabId, "type", target, p.ref);
-      // Re-check after clearing and the pointer move; an earlier clear is not undone (PROTOCOL 2.5).
+      await keyboardFocus(p.tabId, target);
+      // Re-check after clearing, the pointer move and the focus press; an earlier clear is not undone (PROTOCOL 2.5).
       await checkDocument(p);
+      if (field.field) {
+        const still = await invokeElement(p.tabId, { ref: p.ref, action: "field", ...field });
+        if (p.ref !== undefined && still === null) throw new BridgeError(E.refNotFound, p.ref.slice(0, LIMITS.errorTextMaxChars));
+        if (still === null) throw noField(true);
+        fieldCheck(still);
+      }
       await send(p.tabId, "Input.insertText", { text: p.text });
       return {};
     },
@@ -381,14 +478,16 @@ export function pageMethods(pointer: Pointer): Handlers["methods"] {
       if (!p.values.length) throw new BridgeError(E.badParams, "Expected at least one value");
       await checkDocument(p);
       const notSelect = () => new BridgeError(E.badParams, "Element is not an enabled select");
-      const target = await invoke(p.tabId, elementAction, { ref: p.ref, action: "selectable" }) as PointerTarget | false | null;
+      const field = fieldParams(p);
+      const target = await invokeElement<PointerTarget | false | null>(p.tabId, { ref: p.ref, action: "selectable", ...field });
       if (target === null) throw new BridgeError(E.refNotFound, p.ref.slice(0, LIMITS.errorTextMaxChars));
+      fieldCheck(target);
       if (target === false) throw notSelect();
       await pointer.before(p.tabId, "click", target, p.ref, true);
       await checkDocument(p);
-      const result = await invoke(p.tabId, elementAction, { ref: p.ref, action: "select", values: p.values }) as
-        unknown as { selected: string[] } | false | null;
+      const result = await invokeElement<{ selected: string[] } | false | null>(p.tabId, { ref: p.ref, action: "select", values: p.values, ...field });
       if (result === null) throw new BridgeError(E.refNotFound, p.ref.slice(0, LIMITS.errorTextMaxChars));
+      fieldCheck(result);
       if (result === false) throw notSelect();
       return { selected: result.selected };
     },
@@ -397,6 +496,7 @@ export function pageMethods(pointer: Pointer): Handlers["methods"] {
       const { os } = await chrome.runtime.getPlatformInfo();
       const target = await invoke(p.tabId, elementAction, { action: "locate" });
       if (target) await pointer.before(p.tabId, "press", target);
+      await keyboardFocus(p.tabId, target);
       await checkDocument(p);
       for (const event of pressEvents(p.key, p.modifiers, os === "mac")) await send(p.tabId, "Input.dispatchKeyEvent", event);
       return {};
@@ -411,7 +511,10 @@ export function pageMethods(pointer: Pointer): Handlers["methods"] {
           await ensureAttached(p.tabId);
           if (p.ms !== undefined) {
             const timeLeft = remaining();
-            await sleep(Math.min(p.ms, timeLeft));
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            // A dialog ends the wait early; the timer goes with it.
+            try { await untilDialog(p.tabId, new Promise<void>(resolve => { timer = setTimeout(resolve, Math.min(p.ms, timeLeft)); })); }
+            finally { clearTimeout(timer); }
             return { matched: p.ms < timeLeft && remaining() > 0 };
           }
           while (remaining() > 0) {

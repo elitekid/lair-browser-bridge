@@ -1,13 +1,13 @@
 # Lair Browser Bridge 작업 규약
 
-크롬 계열 브라우저(Chrome·Edge·Brave·Chromium) MV3 확장. Lair 데스크톱 앱이 Native Messaging 으로 이 확장에 붙어 실제 브라우저 탭을 읽고·찍고·조작하고, 사람은 Lair 안에서 그 탭 화면을 보고 직접 조작한다. 모든 코딩 에이전트(Claude·Codex·그 밖)가 이 파일을 따른다.
+크롬 계열 브라우저(Chrome·Edge·Brave·네이버 웨일·Vivaldi·Chromium) MV3 확장. Lair 데스크톱 앱이 Native Messaging 으로 이 확장에 붙어 실제 브라우저 탭을 읽고·찍고·조작하고, 사람은 Lair 안에서 그 탭 화면을 보고 직접 조작한다. 모든 코딩 에이전트(Claude·Codex·그 밖)가 이 파일을 따른다.
 
 ## 정본과 범위
 
 - 메시지 형식·연결·권한·화면 스트림의 정본은 `docs/PROTOCOL.md` 하나다. 코드와 문서가 다르면 문서가 맞다. 다르게 만들 사정이 생기면 코드보다 문서를 먼저 고치고, 뜻이 바뀌면 `protocol` 판을 올린다(PROTOCOL 8절).
 - 이 저장소는 확장만 만든다. Lair 앱 쪽(호스트 등록·로컬 소켓·AI 도구·앱 안 보기)은 Lair 저장소 몫이라 여기서 고치지 않는다. 시험용 가짜 호스트는 `test/` 안에서만 만든다.
 - 사용자 승인·짝짓기·위험 동작 확인 단계는 만들지 않는다. 확장 설치만으로 붙는다. 남이 못 붙게 하는 것은 구조로 막는다(Native Messaging `allowed_origins`, `externally_connectable` 없음).
-- 공개판 기준으로 판단한다: macOS·Windows·Linux × Chrome·Edge·Brave·Chromium. 한 사람의 맥 사정에 맞추지 않는다.
+- 공개판 기준으로 판단한다: macOS·Windows·Linux × Chrome·Edge·Brave·웨일·Vivaldi·Chromium. 한 사람의 맥 사정에 맞추지 않는다.
 
 ## 구조 규칙
 

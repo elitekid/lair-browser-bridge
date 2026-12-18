@@ -18,9 +18,11 @@ What it does
 - Lair can open tabs, read page text, take screenshots, click and type in the tabs it is using.
 - Lair shows the tab's screen live, and you can drive it with your own mouse and keyboard from inside Lair.
 - Tabs the AI opens go to a separate "Lair" window and tab group, so your own tabs are not taken over.
+- Send selected text, an image, a link, the whole page or a capture of the visible screen to a Lair conversation from the right-click menu, a keyboard shortcut (Alt+Shift+L) or the popup.
 - The toolbar popup shows whether Lair is connected and which tabs Lair is using.
 
 What you need
+- A Chromium-based browser: Chrome, Edge, Brave, Naver Whale, Vivaldi or Chromium, on macOS, Windows or Linux.
 - The Lair desktop app: https://lair.one/
 - Start Lair once; it registers a small native helper with the browser. The extension then connects by itself. There is no pairing step.
 - Without Lair the extension does nothing and the popup says "Install and start Lair".

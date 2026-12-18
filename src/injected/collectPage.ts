@@ -38,11 +38,15 @@ export function collectPage({ includeHidden, maxElements, maxElementText }:
         labelledByText += (separator + label).slice(0, maxElementText - labelledByText.length);
       }
     }
+    // A page may shadow .type with any value (a getter too): read it once, and only a string is a type
+    // (expectField reads it the same way).
+    const type: unknown = field.type;
     elements.push({
-      ref, tag: el.localName, roleAttr: role, type: field.type,
+      ref, tag: el.localName, roleAttr: role,
+      type: typeof type === "string" ? type : undefined,
       // localName, not instanceof: an element made in another same-origin frame and moved here keeps working.
       ...(el.localName === "select" && { multiple: (el as HTMLSelectElement).multiple, size: (el as HTMLSelectElement).size }),
-      ...(el.localName === "input" && (field.type === "file" || field.type === "email") && { multiple: field.multiple }),
+      ...(el.localName === "input" && (type === "file" || type === "email") && { multiple: field.multiple }),
       // Capped here so a long attribute is not carried to the service worker; pageRead trims it to LIMITS.nameMaxChars.
       autocomplete: attr("autocomplete")?.trim().slice(0, maxElementText),
       draggable: attr("draggable")?.toLowerCase() === "true" || undefined,

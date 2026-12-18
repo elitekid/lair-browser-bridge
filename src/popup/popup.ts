@@ -1,7 +1,7 @@
 // Toolbar popup: connection status + tabs Lair holds. Plain DOM.
 
-import { STORE } from "../protocol";
-import type { ConnState } from "../protocol";
+import { LIMITS, M, STORE } from "../protocol";
+import type { ConnState, ShareFailure } from "../protocol";
 
 const RELEASES_URL = "https://lair.one/#install";
 const t = (key: string, subs?: string | string[]): string => chrome.i18n.getMessage(key, subs) || key;
@@ -85,7 +85,41 @@ async function refresh(): Promise<void> {
   await renderTabs((s[STORE.ownedTabs] as number[]) ?? [], (s[STORE.attachedTabs] as number[]) ?? []);
 }
 
+const SHARE_TEXT: Record<ShareFailure, string> = {
+  not_connected: "shareNotConnected",
+  unsupported: "shareUnsupported",
+  empty: "shareEmpty",
+  old_lair: "shareOldLair",
+  failed: "shareFailed",
+};
+
+/** PROTOCOL 2.9: "Send this page" for the active web tab, and why the last menu or shortcut share failed. */
+async function share(): Promise<void> {
+  const result = $("shareResult");
+  const last = (await chrome.storage.session.get(STORE.shareFailure))[STORE.shareFailure] as
+    { reason: ShareFailure; at: number } | undefined;
+  if (last) {
+    if (Date.now() - last.at < LIMITS.shareFailureShowMs) result.textContent = t(SHARE_TEXT[last.reason] ?? "shareFailed");
+    void chrome.storage.session.remove(STORE.shareFailure);
+  }
+  void chrome.action.setBadgeText({ text: "" });
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const button = $<HTMLButtonElement>("sharePage");
+  button.textContent = t("sharePage");
+  button.hidden = !(tab?.id !== undefined && /^https?:/i.test(tab.url ?? ""));
+  $("share").hidden = button.hidden && !result.textContent;
+  button.onclick = async () => {
+    button.disabled = true;
+    result.textContent = "";
+    const answer = await chrome.runtime.sendMessage({ method: M.share, kind: "page", tabId: tab!.id })
+      .catch(() => undefined) as { ok?: boolean; reason?: ShareFailure } | undefined;
+    result.textContent = t(answer?.ok ? "shareSent" : SHARE_TEXT[answer?.reason ?? "failed"] ?? "shareFailed");
+    button.disabled = false;
+  };
+}
+
 function init(): void {
+  void share();
   $("tabsHeading").textContent = t("tabsHeading");
   $("empty").textContent = t("tabsEmpty");
   const link = $<HTMLAnchorElement>("download");
@@ -97,9 +131,12 @@ function init(): void {
   });
   document.documentElement.lang = chrome.i18n.getUILanguage();
 
-  chrome.storage.onChanged.addListener((_changes, area) => {
-    if (area === "session") void refresh();
-  });
+  const changed = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+    if (area !== "session") return;
+    void refresh();
+  };
+  chrome.storage.onChanged.addListener(changed);
+  window.addEventListener("pagehide", () => chrome.storage.onChanged.removeListener(changed), { once: true });
   void refresh();
 }
 

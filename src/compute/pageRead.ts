@@ -1,4 +1,4 @@
-import { LIMITS, type Box, type PageElement, type PageRead, type PageSignals } from "../protocol";
+import { LIMITS, type Box, type FieldExpect, type PageElement, type PageRead, type PageSignals } from "../protocol";
 
 /** One candidate element as collected in the page (src/injected/collectPage.ts). Already carries its data-lair-ref. */
 export type RawElement = {
@@ -115,7 +115,23 @@ function kept(el: RawElement, includeHidden: boolean): boolean {
 /** autocomplete attribute as tokens: trimmed, lower-case, single spaces, ≤ LIMITS.nameMaxChars; undefined when empty. */
 export function autocompleteHint(raw: string | undefined): string | undefined {
   const hint = raw?.replace(/\s+/g, " ").trim().toLowerCase();
-  return hint ? truncateText(hint, LIMITS.nameMaxChars).text : undefined;
+  // trimEnd after the cut: the result reads back the same through this function (expectField sends it back).
+  return hint ? truncateText(hint, LIMITS.nameMaxChars).text.trimEnd() : undefined;
+}
+
+/**
+ * PROTOCOL 2.5 expectField, normalised by the PageRead rules: type lower-case, autocomplete as autocompleteHint
+ * ("" when that leaves nothing, meaning the field must have none). Only given keys stay; null when none is given (no check).
+ */
+export function fieldExpectation(expect: FieldExpect | undefined): FieldExpect | null {
+  if (!expect) return null;
+  const out: FieldExpect = {};
+  if (expect.type !== undefined) out.type = expect.type.toLowerCase();
+  // The same steps as the attribute goes through (collectPage cuts the trimmed raw value first, then autocompleteHint).
+  if (expect.autocomplete !== undefined) {
+    out.autocomplete = autocompleteHint(expect.autocomplete.trim().slice(0, LIMITS.readElementTextMax)) ?? "";
+  }
+  return out.type === undefined && out.autocomplete === undefined ? null : out;
 }
 
 /**
