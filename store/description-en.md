@@ -23,7 +23,7 @@ What it does
 - The toolbar popup shows whether Lair is connected and which tabs Lair is using, and can disconnect them.
 
 What you need
-- A Chromium-based browser: Chrome, Edge, Brave, Naver Whale, Vivaldi or Chromium, on macOS, Windows or Linux.
+- A Chromium-based browser on macOS, Windows or Linux.
 - The Lair desktop app: https://lair.one/
 - Start Lair once; it registers a small native helper with the browser. The extension then connects by itself. There is no pairing step.
 - Without Lair the extension does nothing and the popup says "Install and start Lair".

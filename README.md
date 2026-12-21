@@ -8,7 +8,7 @@ so Lair's AI tools can read, screenshot and operate real browser tabs, and you c
 - Protocol: [docs/PROTOCOL.md](docs/PROTOCOL.md) (the contract between this extension and Lair)
 - Browsers: Chrome, Edge, Brave, Naver Whale, Vivaldi, Chromium on macOS, Windows and Linux (Chrome 116+).
 
-Status: 0.1.0 (protocol v1), submitted to the stores and in review; the store links work once it is published.
+Status: 0.1.0 (protocol v1), published on Edge Add-ons and in review on the Chrome Web Store; the Chrome link works once it is published.
 
 ## Install
 

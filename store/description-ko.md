@@ -25,7 +25,7 @@ Lair Browser Bridge는 이 브라우저를 같은 컴퓨터의 Lair 데스크톱
 - 도구 막대 팝업에서 Lair 연결 상태와 Lair가 쓰는 탭을 보고 연결을 끊을 수 있습니다.
 
 필요한 것
-- 크롬 계열 브라우저: Chrome, Edge, Brave, 네이버 웨일, Vivaldi, Chromium(macOS·Windows·Linux)
+- macOS·Windows·Linux의 크롬 계열 브라우저
 - Lair 데스크톱 앱: https://lair.one/
 - Lair를 한 번 실행하면 브라우저에 작은 연결 도우미(Native Messaging 호스트)를 등록합니다. 그 뒤로는 확장이 알아서 연결되며, 따로 짝짓는 단계가 없습니다.
 - Lair가 없으면 확장은 아무 일도 하지 않고, 팝업에 "Lair를 설치하고 실행하세요" 안내와 내려받기 링크만 보여 줍니다.
