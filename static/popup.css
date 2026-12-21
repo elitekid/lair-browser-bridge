@@ -47,6 +47,14 @@ h2 { margin: 14px 0 4px; font-size: 11px; font-weight: 600; text-transform: uppe
   color: inherit; font: inherit; text-align: left; cursor: pointer;
 }
 .row:hover { background: var(--hover); }
+.item { display: flex; align-items: center; gap: 4px; }
+.item .row { flex: 1; min-width: 0; }
+.stop {
+  flex: none; padding: 2px 8px; border: 1px solid var(--badge-alt); border-radius: 6px;
+  background: none; color: inherit; font: inherit; font-size: 11px; cursor: pointer;
+}
+.stop:hover { background: var(--hover); }
+.stop:disabled { opacity: 0.5; cursor: default; }
 .fav { width: 16px; height: 16px; flex: none; }
 .text { flex: 1; min-width: 0; }
 .title, .host { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

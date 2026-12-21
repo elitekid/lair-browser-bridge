@@ -1,4 +1,5 @@
 {
+  "pageMarkLabel": { "message": "In use by Lair" },
   "extName": { "message": "Lair Browser Bridge" },
   "extDescription": { "message": "Connects this browser to the Lair desktop app so Lair can read and operate tabs." },
   "statusConnected": { "message": "Connected to Lair" },
@@ -15,6 +16,10 @@
   "tabsEmpty": { "message": "No tabs yet" },
   "badgeLair": { "message": "Lair" },
   "badgeAttached": { "message": "attached" },
+  "actionBadgeAttached": { "message": "ON" },
+  "actionTitleAttached": { "message": "Lair is connected to this tab and can control it. Click to open the panel, where you can disconnect." },
+  "disconnect": { "message": "Disconnect" },
+  "disconnectTitle": { "message": "Stop Lair from using this tab (the same as Cancel on the debugging bar)" },
   "menuShareSelection": { "message": "Send selected text to Lair" },
   "menuShareImage": { "message": "Send image to Lair" },
   "menuShareLink": { "message": "Send link to Lair" },
@@ -27,5 +32,6 @@
   "shareUnsupported": { "message": "This page or item cannot be sent." },
   "shareEmpty": { "message": "There is nothing to send." },
   "shareOldLair": { "message": "This version of Lair cannot receive it. Update Lair." },
+  "shareNotReady": { "message": "Not sent because the work folder in Lair is not ready yet. Check the work folder in the Lair window." },
   "shareFailed": { "message": "Could not send it. Try again." }
 }

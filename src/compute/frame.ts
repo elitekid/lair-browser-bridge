@@ -1,6 +1,6 @@
 /** Screencast / screenshot sizing (PROTOCOL 2.5, 2.6). */
 
-import { LIMITS } from "../protocol";
+import { LIMITS, type ScreencastMeta } from "../protocol";
 
 export type FrameParams = { quality: number; maxWidth: number; maxHeight: number };
 
@@ -36,12 +36,14 @@ export function fitScale(cssWidth: number, maxWidth: number): number {
 /**
  * Page.captureScreenshot params for page.screenshot and the screencast screenshot fallback.
  * viewport = visible area in document CSS px (x/y = visual viewport pageX/pageY), content = full content size (CSS px, for fullPage).
- * Returns { params, width, height } where width/height are the output image pixel size.
+ * Returns { params, width, height } where width/height are the expected output image size in CSS px (width * fit).
  * - format jpeg → include quality; png → no quality.
- * - Not fullPage: clip {x: viewport.x, y: viewport.y, width, height, scale}. fullPage: clip from 0,0 with content size and
- *   captureBeyondViewport:true. fit = min(fitScale(width, maxWidth), fitScale(height, maxHeight)) when maxHeight is given.
- * - deviceScale = device pixels per CSS px (Chrome multiplies the clip by it). clip.scale = fit / deviceScale, so the image is
- *   in CSS px (width * fit) on every screen and never wider than maxWidth on high-DPI displays.
+ * - Not fullPage: no clip. Any clip makes Chrome emulate a viewport for the capture, and a clip.scale below 1 painted the
+ *   page shrunk into the top-left corner for a frame, in the tab and in the screencast (2026-12-19). The image comes in
+ *   device px; the caller measures it and scales it with shotResize.
+ * - fullPage: clip from 0,0 with content size and captureBeyondViewport:true (a full-page shot cannot avoid emulation).
+ *   fit = min(fitScale(width, maxWidth), fitScale(height, maxHeight)) when maxHeight is given.
+ *   deviceScale = device pixels per CSS px (Chrome multiplies the clip by it). clip.scale = fit / deviceScale.
  */
 export function screenshotPlan(input: {
   format: "jpeg" | "png";
@@ -55,19 +57,41 @@ export function screenshotPlan(input: {
 }): { params: Record<string, unknown>; width: number; height: number } {
   const { format, fullPage, viewport, content, quality, maxWidth, maxHeight } = input;
   const { width, height } = fullPage ? content : viewport;
-  const x = fullPage ? 0 : viewport.x;
-  const y = fullPage ? 0 : viewport.y;
   const scale = Math.min(fitScale(width, maxWidth), maxHeight === undefined ? 1 : fitScale(height, maxHeight));
   const deviceScale = input.deviceScale > 0 ? input.deviceScale : 1;
   return {
     params: {
       format,
       fromSurface: true,
-      clip: { x, y, width, height, scale: scale / deviceScale },
+      ...(fullPage && { clip: { x: 0, y: 0, width, height, scale: scale / deviceScale }, captureBeyondViewport: true }),
       ...(format === "jpeg" && { quality }),
-      ...(fullPage && { captureBeyondViewport: true }),
     },
     width: Math.round(width * scale),
     height: Math.round(height * scale),
   };
+}
+
+/**
+ * Output size for a viewport shot taken without a clip (screenshotPlan). width/height = the decoded image in device px,
+ * deviceScale = device px per CSS px. The output is in CSS px (width / deviceScale), shrunk to fit maxWidth and maxHeight
+ * (when given), never enlarged. resize is false when that equals the image, so the caller keeps the bytes as they are.
+ */
+export function shotResize(input: { width: number; height: number; deviceScale: number; maxWidth: number; maxHeight?: number }):
+  { width: number; height: number; resize: boolean } {
+  const deviceScale = input.deviceScale > 0 ? input.deviceScale : 1;
+  const cssWidth = input.width / deviceScale;
+  const cssHeight = input.height / deviceScale;
+  const fit = Math.min(fitScale(cssWidth, input.maxWidth), input.maxHeight === undefined ? 1 : fitScale(cssHeight, input.maxHeight));
+  const width = Math.max(1, Math.min(input.width, Math.round(cssWidth * fit)));
+  const height = Math.max(1, Math.min(input.height, Math.round(cssHeight * fit)));
+  return { width, height, resize: width !== input.width || height !== input.height };
+}
+
+/**
+ * PROTOCOL 2.6 meta is in CSS px. Page.screencastFrame gives the view size and offsetTop in DIP, which the
+ * browser's zoom (chrome.tabs zoom factor, not pageScaleFactor) makes larger than the page's CSS px.
+ */
+export function zoomedMeta(meta: ScreencastMeta, zoom: number): ScreencastMeta {
+  if (!(zoom > 0) || zoom === 1) return meta;
+  return { ...meta, deviceWidth: meta.deviceWidth / zoom, deviceHeight: meta.deviceHeight / zoom, offsetTop: meta.offsetTop / zoom };
 }

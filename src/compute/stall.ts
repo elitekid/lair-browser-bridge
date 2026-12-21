@@ -29,6 +29,17 @@ export function stallAction(i: StallInput): StallAction {
   return "none";
 }
 
+/**
+ * After stallAction said "screenshot": whether to take it. A page that is visible and already showed Lair a frame is idle,
+ * not stalled: Chrome sends no screencast frame while nothing changes, and the last frame still shows the page, so no shot
+ * (a shot every second on every idle page was pure load, 2026-12-19). shown = a frame (screencast or screenshot) went to
+ * Lair on this stream; visibility = document.visibilityState, null when it could not be read. After a stalled report one
+ * shot still goes, so Lair sees the page again.
+ */
+export function fallbackShot(i: { shown: boolean; visibility: string | null; stalledReported: boolean }): boolean {
+  return !i.shown || i.visibility !== "visible" || i.stalledReported;
+}
+
 /** minimized window → "minimized"; tab not active in its window → "hidden"; else "unknown". */
 export function stallReason(windowState: string | undefined, tabActive: boolean | undefined): StallReason {
   if (windowState === "minimized") return "minimized";

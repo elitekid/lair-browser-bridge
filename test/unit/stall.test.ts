@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { stallAction, stallReason } from "../../src/compute/stall";
+import { fallbackShot, stallAction, stallReason } from "../../src/compute/stall";
 
 describe("screencast stalls", () => {
   it("takes a screenshot at the stall and cooldown boundaries for live tabs", () => {
@@ -26,6 +26,14 @@ describe("screencast stalls", () => {
     expect(stallAction(input)).toBe("report_stalled");
     expect(stallAction({ ...input, stalledReported: true })).toBe("none");
     expect(stallAction({ ...input, stalledReported: true, shotInFlight: false, shotTimedOut: false })).toBe("screenshot");
+  });
+
+  it("skips the fallback shot on a visible page that already showed a frame, unless stalled was reported", () => {
+    expect(fallbackShot({ shown: true, visibility: "visible", stalledReported: false })).toBe(false);
+    expect(fallbackShot({ shown: false, visibility: "visible", stalledReported: false })).toBe(true);
+    expect(fallbackShot({ shown: true, visibility: "hidden", stalledReported: false })).toBe(true);
+    expect(fallbackShot({ shown: true, visibility: null, stalledReported: false })).toBe(true);
+    expect(fallbackShot({ shown: true, visibility: "visible", stalledReported: true })).toBe(true);
   });
 
   it("prefers minimized to hidden and otherwise reports unknown", () => {

@@ -1,4 +1,5 @@
 {
+  "pageMarkLabel": { "message": "Lair 사용 중" },
   "extName": { "message": "Lair Browser Bridge" },
   "extDescription": { "message": "이 브라우저를 Lair 앱에 연결해 Lair가 탭을 읽고 조작할 수 있게 합니다." },
   "statusConnected": { "message": "Lair에 연결되었습니다" },
@@ -15,6 +16,10 @@
   "tabsEmpty": { "message": "아직 탭이 없습니다" },
   "badgeLair": { "message": "Lair" },
   "badgeAttached": { "message": "연결됨" },
+  "actionBadgeAttached": { "message": "ON" },
+  "actionTitleAttached": { "message": "Lair가 이 탭에 연결되어 조작할 수 있습니다. 눌러서 연 창에서 연결을 끊을 수 있습니다." },
+  "disconnect": { "message": "연결 끊기" },
+  "disconnectTitle": { "message": "Lair가 이 탭을 더 쓰지 않게 합니다(디버깅 표시줄의 취소와 같음)" },
   "menuShareSelection": { "message": "고른 글을 Lair로 보내기" },
   "menuShareImage": { "message": "이미지를 Lair로 보내기" },
   "menuShareLink": { "message": "링크를 Lair로 보내기" },
@@ -27,5 +32,6 @@
   "shareUnsupported": { "message": "이 페이지나 항목은 보낼 수 없습니다." },
   "shareEmpty": { "message": "보낼 내용이 없습니다." },
   "shareOldLair": { "message": "이 Lair 버전은 받을 수 없습니다. Lair를 업데이트하세요." },
+  "shareNotReady": { "message": "작업 폴더가 아직 준비되지 않아 보내지 못했습니다. Lair 창에서 작업 폴더를 확인하세요." },
   "shareFailed": { "message": "보내지 못했습니다. 다시 시도하세요." }
 }

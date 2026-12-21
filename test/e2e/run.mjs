@@ -162,6 +162,7 @@ class Screencast {
         const { streamId, frameId, source, meta } = params;
         const frame = { streamId, frameId, source, width: meta?.deviceWidth, time: performance.now() };
         if (this.keepSize) Object.assign(frame, { meta, jpeg: jpegSize(params.data) });
+        if (this.keepData) frame.data = params.data;
         if (this.id === undefined) this.earlyFrames.push(frame);
         else this.receive(frame);
       },
@@ -275,7 +276,7 @@ async function runChecks(context, check) {
     await check("01 hello", () => {
       assert.equal(hello?.protocol, 1);
       assert.equal(hello.fileAccess, true, "압축 안 한 개발판은 파일 URL 접근이 켜져 있어야 함");
-      assert.ok(hello.capabilities?.includes("screencast") && ["document", "activate", "ended", "upload", "select", "fields", "field"].every(c => hello.capabilities.includes(c)), "capability 필요");
+      assert.ok(hello.capabilities?.includes("screencast") && ["document", "activate", "ended", "upload", "select", "fields", "field", "values", "readSelector"].every(c => hello.capabilities.includes(c)), "capability 필요");
       assert.ok(["mac", "win", "linux"].includes(hello.platform), "잘못된 platform");
       const { instanceId, sessionId } = hello.browser ?? {};
       assert.ok(typeof instanceId === "string" && instanceId, "hello.browser.instanceId 는 빈 문자열이 아닌 string 이어야 함");
@@ -483,16 +484,22 @@ async function runChecks(context, check) {
 
     await check("19 agent.pointer / Overlay", () => pointerCheck(context, tab().tabId));
     await check("20 frame size vs meta", () => frameSizeCheck(context, tab().tabId));
+    await check("20b browser zoom meta", () => zoomCheck(context, tab().tabId));
     await check("21 screenshot fallback / stalled", () => stallCheck(context, tab().tabId));
+    await check("21b screenshot leaves the page still", () => flashCheck(context, tab().tabId));
     await check("22 tabs.activate / tabs.activated", () => activateCheck(context, tab().tabId));
     await check("23 documentId / expect", () => documentCheck(context, tab().tabId));
     await check("24 screencast.ended", () => endedCheck(context, tab().tabId));
     await check("25 tabs.activate races", () => raceCheck(context, tab().tabId));
     await check("26 page.type clear / page.upload", () => fillUploadCheck(context, tab().tabId));
+    await check("26b page.type value inputs", () => valueInputCheck(context, tab().tabId));
+    await check("26c page.read selector", () => readSelectorCheck(context, tab().tabId));
     await check("27 page.read fields / page.select", () => fieldsSelectCheck(context, tab().tabId));
     await check("28 expectField", () => expectFieldCheck(context, tab().tabId));
     await check("29 conversation / opener / dialog / console / downloads", () => conversationCheck(context));
     await check("30 share", () => shareCheck(context));
+    await check("30b toolbar badge", () => badgeCheck(context));
+    await check("30c tab and page marks", () => markCheck(context));
     // Last: it swaps context.peer for the reloaded extension's connection.
     await check("31 extension reload keeps Lair tabs", () => reloadCheck(context, tab().tabId));
   } finally {
@@ -595,6 +602,50 @@ async function conversationCheck(context) {
     await request("page.dialog", { tabId, accept: true, text: "typed answer" });
     assert.equal((await request("page.evaluate", { tabId, expression: "window.__answer" })).value, "typed answer");
 
+    // confirm opened by a real click (not page.evaluate): the click returns, the dialog shows in tabs.list and
+    // page.dialog, the answer reaches the page, and the tab takes screenshots and keys again afterwards.
+    await request("page.evaluate", { tabId, expression:
+      "const b = Object.assign(document.createElement('button'), { id: 'ask', textContent: 'Ask' }); b.onclick = () => { window.__confirmed = confirm('e2e-confirm'); }; document.body.append(b); 1" });
+    const ask = (await request("page.read", { tabId })).elements.find((element) => element.name === "Ask");
+    assert.ok(ask?.ref, "Ask 단추 ref 필요");
+    // A click in a background (hidden) tab: Chrome holds such input about 5 s and then drops it (PROTOCOL 2.5).
+    await request("page.evaluate", { tabId, expression:
+      "const p = Object.assign(document.createElement('button'), { textContent: 'Plain' }); p.onclick = () => { window.__plain = 1; }; document.body.append(p); 1" });
+    const plainRef = (await request("page.read", { tabId })).elements.find((element) => element.name === "Plain")?.ref;
+    // Background tab: input would be lost, so the AI commands refuse with tab_hidden before changing anything.
+    const hiddenAt = performance.now();
+    const hidden = await rawRequest(context, "page.click", { tabId, ref: plainRef });
+    const hiddenMs = Math.round(performance.now() - hiddenAt);
+    assert.equal(hidden.error?.code, "tab_hidden", `숨은 탭 page.click: ${hidden.error?.code}`);
+    assert.equal(hidden.error?.data?.reason, "hidden", `숨은 탭 reason: ${JSON.stringify(hidden.error?.data)}`);
+    assert.equal(hidden.error?.data?.visibility, "hidden");
+    for (const [method, params] of [["page.press", { key: "a" }], ["page.type", { text: "x" }], ["page.hover", { ref: plainRef }], ["page.scroll", { dy: 50 }]]) {
+      assert.equal((await rawRequest(context, method, { tabId, ...params })).error?.code, "tab_hidden", `숨은 탭 ${method}`);
+    }
+    assert.ok(hiddenMs < 1000, `tab_hidden 이 ${hiddenMs}ms 걸림`);
+    await request("tabs.activate", { tabId });
+    await poll(async () => (await request("page.evaluate", { tabId, expression: "document.visibilityState" })).value === "visible", 3000, signal, "활성화 뒤에도 숨은 탭");
+    await request("page.click", { tabId, ref: plainRef });
+    assert.equal((await request("page.evaluate", { tabId, expression: "window.__plain ?? null" })).value, 1, "활성화 뒤 클릭이 안 감");
+    const clickAt = performance.now();
+    const clicked = await rawRequest(context, "page.click", { tabId, ref: ask.ref });
+    const confirmClickMs = Math.round(performance.now() - clickAt);
+    assert.ok(!clicked.error || clicked.error.code === "dialog_open", `confirm 을 연 page.click: ${clicked.error?.code}`);
+    const confirmDialog = await poll(() => dialogs.find((d) => d.tabId === tabId && d.message === "e2e-confirm"), 3000, signal, "confirm 대화상자 미수신");
+    assert.equal(confirmDialog.type, "confirm");
+    assert.equal((await listed(tabId)).dialog?.type, "confirm", "tabs.list 에 열린 confirm 이 없음");
+    await assert.rejects(request("page.screenshot", { tabId }), { code: "dialog_open" });
+    await request("page.dialog", { tabId, accept: false });
+    assert.equal((await request("page.evaluate", { tabId, expression: "window.__confirmed" })).value, false, "confirm 답이 페이지에 안 감");
+    assert.equal((await listed(tabId)).dialog, undefined, "닫은 confirm 이 tabs.list 에 남음");
+    const afterShot = await request("page.screenshot", { tabId });
+    assert.ok(afterShot.data?.length > 100, "confirm 닫은 뒤 page.screenshot 실패");
+    await request("page.evaluate", { tabId, expression: "window.__keys = []; addEventListener('keydown', (e) => window.__keys.push(e.key)); 1" });
+    await request("page.press", { tabId, key: "a" });
+    assert.deepEqual((await request("page.evaluate", { tabId, expression: "window.__keys" })).value, ["a"], "confirm 닫은 뒤 키가 안 감");
+    const noDialog = await rawRequest(context, "page.dialog", { tabId, accept: true });
+    assert.ok(noDialog.error, "열린 대화상자 없는데 page.dialog 성공");
+
     // Console turns on with the first page.console.
     await request("page.console", { tabId });
     await request("page.evaluate", { tabId, expression: "console.log('e2e-console', 7); 1" });
@@ -609,7 +660,7 @@ async function conversationCheck(context) {
       ?.find((d) => d.name === "lair-e2e.txt" && d.state === "completed"), 5000, signal, "downloadsFor 에 내려받기가 없음");
     assert.deepEqual(Object.keys(download).sort(), ["guid", "name", "state"]);
     assert.equal((await listed(tabId, { downloadsFor: "other" })).downloads?.length ?? 0, 0);
-    return `물려받기 ${inherited.conversation}(_blank ${blankMs}ms), 넘긴 탭 transferred, alert·prompt, console ${lines.length}줄, 내려받기 ${download.state}`;
+    return `물려받기 ${inherited.conversation}(_blank ${blankMs}ms), 넘긴 탭 transferred, alert·prompt·클릭 confirm(click ${clicked.error?.code ?? "ok"} ${confirmClickMs}ms, 닫은 뒤 찍기·키), 숨은 탭 tab_hidden ${hiddenMs}ms, console ${lines.length}줄, 내려받기 ${download.state}`;
   } finally {
     peer.off("page.dialogOpening", onDialog);
     for (const id of opened) await request("tabs.close", { tabId: id }).catch(() => {});
@@ -681,16 +732,321 @@ async function shareCheck(context) {
     const old = await share({ kind: "page" });
     peer.shareError = null;
     assert.deepEqual(old.answer, { ok: false, reason: "old_lair" });
+    peer.shareError = { code: "lair_not_ready", message: "No work folder" };
+    const notReady = await share({ kind: "page" });
+    peer.shareError = { code: "e2e_unknown_code", message: "?" };
+    const unknown = await share({ kind: "page" });
+    peer.shareError = null;
+    assert.deepEqual(notReady.answer, { ok: false, reason: "not_ready" });
+    assert.deepEqual(unknown.answer, { ok: false, reason: "failed" }, "모르는 오류 코드가 일반 실패가 아님");
     const blank = await share({ kind: "link" });
     assert.deepEqual(blank.answer, { ok: false, reason: "empty" });
     // Two shares at once use one temporary attachment; the later one finishing first must not cut the other off.
     const both = await Promise.all([share({ kind: "screenshot" }), share({ kind: "image", srcUrl: origin + "/wide.png" })]);
     assert.deepEqual(both.map((b) => b.answer), [{ ok: true }, { ok: true }], "동시에 보낸 share 가 실패");
     assert.equal(await debuggerOn(), false, "동시 share 뒤 임시 디버거 연결이 남음");
-    return `selection ${s.markdown.length}자, image ${width}x${height} ${Math.round(data.length * 0.75 / 1024)}KB, screenshot ${shot.image.width}x${shot.image.height}, old_lair·empty`;
+
+    // The popup's Disconnect on an attached tab: like the debugging bar's Cancel, with tab.detached canceled_by_user.
+    await request("tab.attach", { tabId, conversation: "conv-popup" });
+    const popupEval = async (expression) => (await cdp.call("Runtime.evaluate", { expression, returnByValue: true }, sessionId)).result?.value;
+    const stopButton = `[...document.querySelectorAll(".item")].find((i) => i.textContent.includes("Lair Share"))?.querySelector(".stop")`;
+    await poll(async () => await popupEval(`!!${stopButton}`), 3000, signal, "팝업에 연결 끊기 단추가 없음").catch(async (error) => {
+      const rows = await popupEval(`JSON.stringify({ rows: [...document.querySelectorAll("#tabs > *")].map((r) => r.className + ":" + r.textContent.slice(0, 40)), stops: document.querySelectorAll(".stop").length })`);
+      const list = (await request("tabs.list")).tabs.find((t) => t.tabId === tabId);
+      throw new Error(`${error.message} ${rows} attached=${list?.attached}`);
+    });
+    const detached = new Promise((resolve) => {
+      const on = (params) => { if (params.tabId === tabId) { peer.off("tab.detached", on); resolve(params); } };
+      peer.on("tab.detached", on);
+    });
+    const badgeOf = async () => (await cdp.call("Runtime.evaluate", { awaitPromise: true, returnByValue: true,
+      expression: `chrome.action.getBadgeText({ tabId: ${tabId} })` }, sessionId)).result?.value;
+    await poll(async () => (await badgeOf()) === "ON", 3000, signal, "팝업 끊기 전 배지가 ON 이 아님");
+    await popupEval(`${stopButton}.click(); 1`);
+    const event = await Promise.race([detached, new Promise((_, reject) => setTimeout(() => reject(new Error("팝업 끊기 뒤 tab.detached 없음")), 3000))]);
+    assert.equal(event.reason, "canceled_by_user");
+    const after = (await request("tabs.list")).tabs.find((t) => t.tabId === tabId);
+    assert.equal(after?.attached, false, "팝업 끊기 뒤 attached");
+    assert.equal(after?.transferred, undefined, "팝업 끊기 뒤 넘김 표시가 남음");
+    assert.equal(await debuggerOn(), false, "팝업 끊기 뒤 디버거가 남음");
+    await poll(async () => !(await popupEval(`!!${stopButton}`)), 3000, signal, "끊은 뒤에도 팝업에 단추가 남음");
+    await poll(async () => (await badgeOf()) === "", 3000, signal, "팝업 끊기 뒤 배지가 남음");
+    return `팝업 연결 끊기 canceled_by_user(배지 ON→""), selection ${s.markdown.length}자, image ${width}x${height} ${Math.round(data.length * 0.75 / 1024)}KB, screenshot ${shot.image.width}x${shot.image.height}, old_lair·not_ready·모르는 코드 failed·empty`;
   } finally {
     if (popup) await cdp.call("Target.closeTarget", { targetId: popup }).catch(() => {});
     close();
+    await request("tabs.close", { tabId }).catch(() => {});
+  }
+}
+
+/** An extension page (popup.html) for chrome.* reads; call() evaluates there and awaits a promise. */
+async function extensionPage(context) {
+  const { cdp, close } = await browserCdp(context);
+  const { targetId } = await cdp.call("Target.createTarget", { url: `chrome-extension://${extensionId()}/popup.html`, background: true });
+  const { sessionId } = await cdp.call("Target.attachToTarget", { targetId, flatten: true });
+  await poll(async () => (await cdp.call("Runtime.evaluate", { expression: "document.readyState", returnByValue: true }, sessionId))
+    .result?.value === "complete", 5000, context.signal, "확장 페이지가 열리지 않음");
+  const call = async (expression) => (await cdp.call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId)).result?.value;
+  const badge = (tabId) => call(`chrome.action.getBadgeText(${tabId === undefined ? "{}" : `{ tabId: ${tabId} }`})`);
+  /** Waits for the badge of tabId (undefined: the global one) to read text. */
+  const badgeIs = async (tabId, text, what) => {
+    let last;
+    await poll(async () => (last = await badge(tabId)) === text, 3000, context.signal, "").catch(() => {
+      throw new Error(`${what}: 배지가 ${JSON.stringify(last)} (기대 ${JSON.stringify(text)})`);
+    });
+  };
+  return { cdp, sessionId, call, badge, badgeIs,
+    close: async () => { await cdp.call("Target.closeTarget", { targetId }).catch(() => {}); close(); } };
+}
+
+// Observe the page directly, even after detach or while the fake app is offline.
+async function markCheck(context) {
+  const { peer, origin, signal } = context;
+  const page = await extensionPage(context);
+  const { call, cdp } = page;
+  const url = origin + "/mark";
+  const win = await call(`chrome.windows.create({url:"${url}", type:"normal", focused:true})`);
+  try {
+    const tabId = win.tabs[0].id;
+    const request = (method, params = {}) => peer.request(method, { tabId, ...params }, 8000, signal);
+    const wait = (fn, detail) => poll(fn, 3500, signal, detail);
+    const tab = () => call(`chrome.tabs.get(${tabId})`);
+    await wait(async () => (await tab()).status === "complete" && (await tab()).url === url, "시험 탭 로드");
+    const targetId = (await cdp.call("Target.getTargets")).targetInfos.find(t => t.url === url).targetId;
+    // Outside the extension session, observe briefly and release before the next tab.attach.
+    const detachedDom = async expression => {
+      const { sessionId } = await cdp.call("Target.attachToTarget", { targetId, flatten: true });
+      try {
+        const result = await cdp.call("Runtime.evaluate", { expression, returnByValue: true }, sessionId);
+        assert.ok(!result.exceptionDetails, result.exceptionDetails?.exception?.description);
+        return result.result.value;
+      } finally {
+        await cdp.call("Target.detachFromTarget", { sessionId });
+      }
+    };
+    const dom = expression => call(`chrome.debugger.sendCommand({tabId:${tabId}},"Runtime.evaluate",
+      {expression:${JSON.stringify(expression)},returnByValue:true,awaitPromise:true}).then(r=>r.result.value)`);
+    const visible = () => dom('document.querySelector(":root > lair-mark")?.getBoundingClientRect().width > 0');
+    const layout = evaluate => evaluate("[document.documentElement.scrollWidth,document.documentElement.scrollHeight,document.querySelector('button').getBoundingClientRect().toJSON()]");
+    const group = () => call(`chrome.tabs.get(${tabId}).then(t => t.groupId < 0 ? null : chrome.tabGroups.get(t.groupId))`);
+    const extra = () => call(`chrome.tabs.create({windowId:${win.id},active:false,url:"about:blank"}).then(t=>t.id)`);
+    const work = ids => call(`chrome.tabs.group({tabIds:${JSON.stringify(ids)},createProperties:{windowId:${win.id}}})
+      .then(id=>chrome.tabGroups.update(id,{title:"Work",color:"red"}))`);
+    // Plan: a shared user tab keeps its own group and place; only the page shows the mark.
+    const place = async () => { const t = await tab(); return [t.index, t.groupId, t.windowId]; };
+    const attach = async () => {
+      await request("tab.attach");
+      await wait(visible, "페이지 표시 없음");
+    };
+    const detach = async () => {
+      await request("tab.detach");
+      assert.equal(await detachedDom('document.querySelector("lair-mark") === null'), true);
+    };
+    const other = await extra();
+    const original = await work([other, tabId]);
+    const where = await place();
+    const before = await layout(detachedDom);
+    await attach();
+    assert.deepEqual(await place(), where, "사용자 탭은 자리·묶음 그대로");
+    assert.equal((await group()).id, original.id);
+    assert.deepEqual(await layout(dom), before);
+    assert.deepEqual(await dom(`[document.elementFromPoint(0,1).tagName,document.elementFromPoint(innerWidth/2,12).tagName,
+      document.querySelector("lair-mark").getAttribute("aria-hidden"), document.querySelector("lair-mark").shadowRoot]`),
+      ["MAIN", "MAIN", "true", null]);
+    assert.doesNotMatch(await dom("document.body.innerText + document.documentElement.textContent"), /Lair/);
+    assert.doesNotMatch((await request("page.read")).text, /Lair/);
+    // Effects: the closed shadow root hides its animations from document.getAnimations(), so count what
+    // Element.prototype.animate hands out (the mark runs in the main world). A click starts the glow (4 strips)
+    // and one ripple; a key only the glow; after the idle time nothing runs or holds.
+    await dom(`(() => { const animate = Element.prototype.animate; window.__marks = [];
+      Element.prototype.animate = function (...a) { const x = animate.apply(this, a); window.__marks.push(x); return x; }; })()`);
+    const effects = () => dom(`[window.__marks.length, window.__marks.filter(a => a.playState === "running" ||
+      (a.playState === "finished" && a.effect.getTiming().fill === "forwards")).length]`);
+    const { elements } = await request("page.read");
+    const button = elements.find(e => e.role === "button" && e.name === "Target").ref;
+    await request("page.click", { ref: button });
+    let seen;
+    await wait(async () => (seen = await effects())[0] === 5, "클릭 뒤 빛 4 + 물결 1").catch(e => { throw new Error(e.message + " " + seen); });
+    await wait(async () => (await effects())[1] === 0, "쉰 뒤 애니메이션 남음").catch(async e => {
+      throw new Error(e.message + " " + await dom(`JSON.stringify(window.__marks.map(a => [a.playState, a.currentTime | 0,
+        a.effect.getTiming().duration, a.effect.getKeyframes().map(k => k.opacity ?? k.transform)]))`));
+    });
+    assert.equal((await effects())[0], 5 + 4, "빛이 서서히 꺼짐(4)");
+    await request("page.press", { key: "Tab" });
+    await wait(async () => (await effects())[0] === 5 + 4 + 4, "키 입력 뒤 빛 4");
+    for (const fullPage of [false, true]) {
+      const shot = await request("page.screenshot", { format: "png", fullPage });
+      const pixels = await call(`(async () => {
+        const image = await createImageBitmap(await (await fetch("data:image/png;base64,${shot.data}")).blob());
+        const w = image.width, h = image.height;
+        const c = new OffscreenCanvas(w,h).getContext("2d");
+        c.drawImage(image,0,0);
+        return [[0,h/2],[w-1,h/2],[w/2,0],[w/2,h-1],[w/2,12*h/${await dom("innerHeight")}],[24,h/2]]
+          .map(([x,y])=>Array.from(c.getImageData(x,y,1,1).data));
+      })()`);
+      assert.deepEqual(pixels, Array(6).fill([96,192,96,255]));
+      assert.equal(await visible(), true);
+    }
+    await wait(async () => (await effects())[1] === 0, "키 입력 뒤 애니메이션 남음");
+    assert.equal((await effects())[0], 5 + 4 + 4 + 4, "물결은 클릭 때만");
+    // Quick clicks: the glow is made once while lit, and at most one ripple runs.
+    const ripples = () => dom(`window.__marks.filter(a => a.playState === "running" && "transform" in a.effect.getKeyframes()[0]).length`);
+    let count = (await effects())[0];
+    for (let i = 0; i < 3; i++) await request("page.click", { ref: button });
+    assert.ok(await ripples() <= 1, "물결은 한 번에 하나");
+    const quick = (await effects())[0] - count;
+    assert.ok(quick >= 4 + 1 && quick <= 4 + 3, "빠른 클릭: 빛 4 + 물결 1~3, " + quick);
+    // Input during the fade-out turns it back from where it is, not from 0.
+    const fadingOut = `window.__marks.slice(-4).every(a => a.playState === "running" && Number(a.effect.getKeyframes()[1].opacity) === 0 &&
+      a.effect.getComputedTiming().progress > 0.05 && a.effect.getComputedTiming().progress < 0.5)`;
+    await poll(() => dom(fadingOut), 4000, signal, "꺼지는 빛");
+    count = (await effects())[0];
+    await request("page.press", { key: "Tab" });
+    await wait(async () => (await effects())[0] === count + 4, "끄는 중 입력 뒤 빛 4");
+    const resumed = await dom(`window.__marks.slice(-4).map(a => Number(a.effect.getKeyframes()[0].opacity))`);
+    assert.ok(resumed.every(v => v > 0.02 && v < 1), "끄는 중 입력은 지금 값에서 다시 켬, " + resumed);
+    await wait(async () => (await effects())[1] === 0, "끄는 중 입력 뒤 애니메이션 남음");
+    // Reduced motion: nothing animates; the glow is on while input comes and off after the idle time.
+    const cssWidth = await dom("innerWidth");
+    const glowPixel = () => call(`chrome.debugger.sendCommand({tabId:${tabId}},"Page.captureScreenshot",{format:"png"})
+      .then(async r => { const image = await createImageBitmap(await (await fetch("data:image/png;base64," + r.data)).blob());
+        const c = new OffscreenCanvas(image.width, image.height).getContext("2d"); c.drawImage(image, 0, 0);
+        return Array.from(c.getImageData(Math.round(12 * image.width / ${cssWidth}), image.height / 2, 1, 1).data); })`);
+    const setMotion = value => call(`chrome.debugger.sendCommand({tabId:${tabId}},"Emulation.setEmulatedMedia",
+      {features:[{name:"prefers-reduced-motion",value:"${value}"}]})`);
+    await setMotion("reduce");
+    try {
+      count = (await effects())[0];
+      await request("page.click", { ref: button });
+      await wait(async () => (await glowPixel()).join() !== "96,192,96,255", "동작 줄이기: 빛 켜짐");
+      assert.equal((await effects())[0], count, "동작 줄이기: 애니메이션 없음");
+      await wait(async () => (await glowPixel()).join() === "96,192,96,255", "동작 줄이기: 쉰 뒤 꺼짐");
+      assert.equal((await effects())[0], count, "동작 줄이기: 끌 때도 애니메이션 없음");
+    } finally {
+      await setMotion("");
+    }
+    await request("page.navigate", { url: url + "?new", waitUntil: "load" });
+    await wait(visible, "새 문서에 표시 없음");
+    peer.sendEvt("bridge.status", { app: "not_running" });
+    try {
+      await wait(async () => await dom('!document.querySelector("lair-mark")'), "연결 끊김 뒤 표시 남음");
+    } finally {
+      peer.sendEvt("bridge.status", { app: "connected" });
+    }
+    await wait(visible, "다시 연결 뒤 표시 없음");
+    await detach();
+    assert.deepEqual(await place(), where, "분리 뒤에도 자리·묶음 그대로");
+    assert.equal((await group()).id, original.id);
+    // A user tab outside any group stays outside.
+    await call(`chrome.tabs.ungroup(${tabId})`);
+    const plain = await place();
+    await attach();
+    assert.deepEqual(await place(), plain);
+    await detach();
+    assert.deepEqual(await place(), plain);
+    // Tabs Lair opens share one blue Lair group in the Lair window.
+    const opened = [];
+    for (let i = 0; i < 2; i++) opened.push((await request("tabs.open", { url: url + "?lair" + i, background: true })).tab.tabId);
+    const lairGroups = await call(`Promise.all(${JSON.stringify(opened)}.map(id=>chrome.tabs.get(id)))
+      .then(ts=>Promise.all(ts.map(t=>t.groupId<0?null:chrome.tabGroups.get(t.groupId))))`);
+    assert.ok(lairGroups.every(g => g && g.id === lairGroups[0].id && g.title === "Lair" && g.color === "blue"), JSON.stringify(lairGroups));
+    // A Lair tab a person takes out of the group stays out: neither window.ensure nor tabs.open groups it again.
+    await call(`chrome.tabs.ungroup(${opened[0]})`);
+    await request("window.ensure");
+    opened.push((await request("tabs.open", { url: url + "?lair2", background: true })).tab.tabId);
+    const regrouped = await call(`Promise.all(${JSON.stringify(opened)}.map(id=>chrome.tabs.get(id).then(t=>t.groupId)))`);
+    assert.ok(regrouped[0] < 0 && regrouped[2] === lairGroups[0].id, "빼낸 Lair 탭은 다시 안 묶음, " + regrouped);
+    for (const id of opened) await request("tabs.close", { tabId: id });
+    const measurement = { userTab: where, plain, lairGroup: lairGroups[0].id, regrouped };
+    return JSON.stringify(measurement);
+  } finally {
+    if (win) await call(`chrome.windows.remove(${win.id})`);
+    await page.close();
+  }
+}
+
+// PROTOCOL 3 toolbar badge: an attached tab shows "ON" on its own badge (Vivaldi 8.3 on Windows shows no debugging
+// bar), detaching takes it off, attaching again brings it back, and a share's outcome shows over it, then "ON" again.
+async function badgeCheck(context) {
+  const { peer, origin, signal } = context;
+  const request = (method, params, timeoutMs) => peer.request(method, params, timeoutMs, signal);
+  const otherSite = origin.replace("127.0.0.1", "localhost");
+  const { tab } = await request("tabs.open", { url: origin + "/form", background: false });
+  const tabId = tab.tabId;
+  const { tab: plain } = await request("tabs.open", { url: origin + "/form", background: true });
+  const page = await extensionPage(context);
+  const { cdp, call, badge, badgeIs } = page;
+  let worker;
+  try {
+    await badgeIs(tabId, "", "붙기 전 Lair 탭");
+    await request("tab.attach", { tabId });
+    await badgeIs(tabId, "ON", "tab.attach 뒤");
+    const title = await call(`chrome.action.getTitle({ tabId: ${tabId} })`);
+    assert.equal(title, await call(`chrome.i18n.getMessage("actionTitleAttached")`), "붙은 탭 설명 글");
+    assert.equal(await badge(plain.tabId), "", "안 붙은 탭에 배지");
+    // Measured, not assumed (CfT 159): a new document clears the tab's own badge, so the extension paints it again.
+    await request("page.navigate", { tabId, url: otherSite + "/form", waitUntil: "load" }, 8000);
+    const navigated = performance.now();
+    await badgeIs(tabId, "ON", "다른 사이트로 이동한 뒤");
+    const afterNavigate = `${Math.round(performance.now() - navigated)}ms`;
+    assert.equal(await call(`chrome.action.getTitle({ tabId: ${tabId} })`), title, "이동 뒤 설명 글");
+    await request("page.navigate", { tabId, url: origin + "/form", waitUntil: "load" }, 8000);
+    await badgeIs(tabId, "ON", "같은 사이트로 돌아온 뒤");
+    await request("tab.detach", { tabId });
+    await badgeIs(tabId, "", "tab.detach 뒤");
+    assert.equal(await call(`chrome.action.getTitle({ tabId: ${tabId} })`), await call(`chrome.i18n.getMessage("extName")`), "끊은 뒤 설명 글이 남음");
+    await request("page.evaluate", { tabId, expression: "1" });
+    await badgeIs(tabId, "ON", "명령으로 다시 붙은 뒤");
+
+    // A share's outcome: the menu and the shortcut call showShare, which CDP cannot press. A conditional breakpoint
+    // in the worker's storage listener calls the real showShare in its module scope and never pauses.
+    const source = readFileSync(join(root, "dist/background.js"), "utf8").split("\n");
+    const line = source.findIndex((text) => /STORE\.attachedTabs in changes/.test(text));
+    const name = source.join("\n").match(/function (showShare\d*)\(/)?.[1];
+    assert.ok(line >= 0 && name, "background.js 에서 배지 코드를 찾지 못함");
+    const target = (await cdp.call("Target.getTargets")).targetInfos
+      .find((info) => info.type === "service_worker" && info.url.startsWith(`chrome-extension://${extensionId()}/`));
+    assert.ok(target, "확장 서비스 워커 대상을 찾지 못함");
+    ({ sessionId: worker } = await cdp.call("Target.attachToTarget", { targetId: target.targetId, flatten: true }));
+    await cdp.call("Debugger.enable", {}, worker);
+    const showShare = async (outcome) => {
+      const { breakpointId } = await cdp.call("Debugger.setBreakpointByUrl", { urlRegex: "background\\.js$", lineNumber: line,
+        condition: `(${name}(${JSON.stringify(outcome)}), globalThis.e2eBadgeHits = (globalThis.e2eBadgeHits || 0) + 1, false)` }, worker);
+      const hits = async () => (await cdp.call("Runtime.evaluate", { expression: "globalThis.e2eBadgeHits || 0", returnByValue: true }, worker)).result.value;
+      try {
+        const before = await hits();
+        await call(`chrome.storage.session.set({ e2eBadge: Math.random() })`);
+        await poll(async () => (await hits()) > before, 3000, signal, "배지 중단점이 불리지 않음");
+      } finally { await cdp.call("Debugger.removeBreakpoint", { breakpointId }, worker); }
+    };
+    await showShare("sent");
+    await badgeIs(tabId, "OK", "보내기 성공 중 붙은 탭");
+    await badgeIs(plain.tabId, "OK", "보내기 성공 중 안 붙은 탭");
+    const sentAt = performance.now();
+    await poll(async () => (await badge(tabId)) === "ON", 5000, signal, "보내기 성공 표시 뒤 붙은 탭이 ON 으로 안 돌아감");
+    const backMs = Math.round(performance.now() - sentAt);
+    await badgeIs(plain.tabId, "", "보내기 성공 표시 뒤 안 붙은 탭");
+    // A failure stays until the popup shows why: the popup removes STORE.shareFailure when it opens.
+    await call(`chrome.storage.session.set({ shareFailure: { reason: "failed", at: Date.now() } })`);
+    await showShare("failed");
+    await badgeIs(tabId, "!", "보내기 실패 중 붙은 탭");
+    await badgeIs(undefined, "!", "보내기 실패 중 전역 배지");
+    // Detaching while the failure shows: the tab falls back to the global "!"; attaching again shows the failure too.
+    await request("tab.detach", { tabId });
+    await badgeIs(tabId, "!", "실패 표시 중 끊은 탭");
+    assert.deepEqual(await call(`chrome.action.getBadgeBackgroundColor({ tabId: ${tabId} })`), [217, 48, 37, 255], "끊은 탭 배지 색이 실패 색이 아님");
+    await request("page.evaluate", { tabId, expression: "1" });
+    await badgeIs(tabId, "!", "실패 표시 중 다시 붙은 탭");
+    await call("location.reload(); 1").catch(() => {});
+    await poll(async () => (await call("document.readyState").catch(() => "")) === "complete", 5000, signal, "팝업 다시 열기 실패");
+    await badgeIs(tabId, "ON", "팝업을 연 뒤 붙은 탭");
+    await badgeIs(plain.tabId, "", "팝업을 연 뒤 안 붙은 탭");
+    return `ON·설명 글, 이동 뒤 ON(load 뒤 ${afterNavigate}), 끊기 "", 다시 붙기 ON, 보내기 OK ${backMs}ms 뒤 ON, 실패 ! 는 팝업 뒤 ON`;
+  } finally {
+    if (worker) await cdp.call("Debugger.disable", {}, worker).catch(() => {});
+    await call("chrome.storage.session.remove('e2eBadge')").catch(() => {});
+    await page.close();
+    await request("tabs.close", { tabId: plain.tabId }).catch(() => {});
     await request("tabs.close", { tabId }).catch(() => {});
   }
 }
@@ -763,13 +1119,22 @@ async function reloadCheck(context, tabId) {
     const t = find((await request("tabs.list", {})).tabs);
     return t?.lairOwned && t.attached ? t : null;
   }, 5000, signal, "다시 불러오기 뒤 탭이 lairOwned·attached 로 남지 않음");
-  // tab.detach before any command only clears the listing; the next command attaches again.
-  await request("tab.detach", { tabId });
-  assert.equal(find((await request("tabs.list", {})).tabs)?.attached, false, "다시 붙기 전 tab.detach 뒤 attached 가 남음");
-  assert.equal((await request("page.evaluate", { tabId, expression: "location.host" })).value, new URL(otherSite).host);
-  assert.equal(find((await request("tabs.list", {})).tabs)?.attached, true, "명령 뒤 다시 붙지 않음");
+  // PROTOCOL 3: a reload clears every badge; the restored attached tab gets its own again.
+  const page = await extensionPage(context);
+  try {
+    await page.badgeIs(tabId, "ON", "다시 불러온 뒤 되살린 탭");
+    // tab.detach before any command only clears the listing; the next command attaches again.
+    await request("tab.detach", { tabId });
+    assert.equal(find((await request("tabs.list", {})).tabs)?.attached, false, "다시 붙기 전 tab.detach 뒤 attached 가 남음");
+    await page.badgeIs(tabId, "", "다시 불러온 뒤 tab.detach");
+    assert.equal((await request("page.evaluate", { tabId, expression: "location.host" })).value, new URL(otherSite).host);
+    assert.equal(find((await request("tabs.list", {})).tabs)?.attached, true, "명령 뒤 다시 붙지 않음");
+    await page.badgeIs(tabId, "ON", "다시 불러온 뒤 명령으로 다시 붙음");
+  } finally {
+    await page.close();
+  }
   await request("page.navigate", { tabId, url: origin + "/form", waitUntil: "load" }, 8000);
-  return `sessionId 같음, tabId=${after.tabId} lairOwned·attached 유지, 대상 id 같음(사이트 바뀐 뒤)`;
+  return `sessionId 같음, tabId=${after.tabId} lairOwned·attached 유지, 대상 id 같음(사이트 바뀐 뒤), 배지 ON·끊기·다시 붙기`;
 }
 
 // PROTOCOL 2.6 AI pointer: events, the stepped walk only while a screencast is open, and whether the
@@ -889,9 +1254,125 @@ async function frameSizeCheck(context, tabId) {
   return JSON.stringify(out);
 }
 
+// PROTOCOL 2.6: browser zoom (Ctrl+plus) inflates the screencast's DIP sizes while input takes CSS px, so frame meta
+// must be divided by the zoom. Lair maps a view point as fraction x meta.deviceWidth; at 150 % an undivided meta sent
+// clicks 1.5 times too far (Vivaldi 8.3 Linux, 2026-12-19). Zoom is per tab here so other tabs on the origin keep 100 %.
+async function zoomCheck(context, mainTabId) {
+  const { peer, origin, signal } = context;
+  const request = (method, params, timeoutMs) => peer.request(method, params, timeoutMs, signal);
+  const { tab } = await request("tabs.open", { url: origin + "/form", background: false });
+  const tabId = tab.tabId;
+  const { cdp, close } = await browserCdp(context);
+  let stream;
+  try {
+    const { targetId } = await cdp.call("Target.createTarget", { url: `chrome-extension://${extensionId()}/popup.html`, background: true });
+    const { sessionId } = await cdp.call("Target.attachToTarget", { targetId, flatten: true });
+    await poll(async () => (await cdp.call("Runtime.evaluate", { expression: "document.readyState", returnByValue: true }, sessionId))
+      .result?.value === "complete", 5000, signal, "확장 페이지가 열리지 않음");
+    const setZoom = (zoom) => cdp.call("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression:
+      `chrome.tabs.setZoomSettings(${tabId}, { scope: "per-tab" }).then(() => chrome.tabs.setZoom(${tabId}, ${zoom})).then(() => chrome.tabs.getZoom(${tabId}))` }, sessionId);
+    const evaluate = async (expression) => (await request("page.evaluate", { tabId, expression })).value;
+    const lastMeta = async (since) => {
+      await poll(() => stream.frames.slice(since).some((frame) => frame.source === "screencast" && frame.meta), 4000, signal, "줌 뒤 screencast 프레임 없음");
+      return stream.frames.filter((frame) => frame.meta).at(-1).meta;
+    };
+    stream = new Screencast(peer, tabId, 0);
+    stream.keepSize = true;
+    stream.keepData = true;
+    await stream.start(signal);
+    const before = await lastMeta(0);
+    const zoomed = (await setZoom(1.5)).result?.value;
+    assert.equal(zoomed, 1.5, "chrome.tabs.setZoom 1.5 가 안 먹음");
+    // Frames already in flight still carry the old size; wait for the page to lay out at the new width first.
+    await poll(async () => (await evaluate("innerWidth")) < before.deviceWidth - 50, 4000, signal, "줌 뒤 innerWidth 가 줄지 않음");
+    const css = await evaluate("[innerWidth, innerHeight]");
+    await evaluate("document.body.dataset.tick = String(Date.now()); 1");
+    let meta;
+    await poll(async () => {
+      meta = await lastMeta(stream.frames.length - 1);
+      return Math.abs(meta.deviceWidth - css[0]) <= 2;
+    }, 4000, signal, "줌 150% 에서 meta.deviceWidth 가 CSS 폭과 다름").catch((error) => {
+      error.message += ` ${JSON.stringify({ css, meta })}`;
+      throw error;
+    });
+    assert.ok(Math.abs(meta.deviceHeight - css[1]) <= 2, `meta.deviceHeight ${meta.deviceHeight} 가 CSS 높이 ${css[1]} 과 다름`);
+    // A click mapped the way Lair maps a view point lands on the button.
+    const { button } = formElements(await request("page.read", { tabId }));
+    const point = {
+      tabId, button: "left", clickCount: 1,
+      x: (button.box.x + button.box.w / 2) / css[0] * meta.deviceWidth,
+      y: (button.box.y + button.box.h / 2) / css[1] * meta.deviceHeight,
+    };
+    peer.sendEvt("input.mouse", { ...point, kind: "down" });
+    peer.sendEvt("input.mouse", { ...point, kind: "up" });
+    await poll(async () => (await evaluate("document.querySelector('#out').textContent")).startsWith("clicked:"), 2500, signal,
+      "줌 150% 에서 meta 로 환산한 클릭이 Go 단추에 닿지 않음");
+    // Every frame for a while after the zoom shows the whole view: the meta stays the CSS size and the image keeps the
+    // view's device size and shape (a Windows run saw a top-left 2/3 picture, 2026-12-19).
+    const fullWidth = stream.frames.filter((frame) => frame.source === "screencast" && frame.jpeg).at(0)?.jpeg.width;
+    // A red mark fixed at the view's bottom-right corner must be red at the same place in each picture (decoded in the
+    // extension page): a top-left part blown up to the full size keeps the size and shape but loses the mark.
+    const mark = await evaluate(`(() => { const m = document.createElement("div"); m.id = "zoom-mark";
+      m.style.cssText = "position:fixed;right:24px;bottom:8px;width:48px;height:48px;background:#f00;z-index:2147483647";
+      document.body.append(m); const r = m.getBoundingClientRect();
+      return [(r.left + r.width / 2) / innerWidth, (r.top + r.height / 2) / innerHeight]; })()`);
+    const pixelAt = async (data) => (await cdp.call("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression:
+      `(async () => { const b = await createImageBitmap(await (await fetch("data:image/jpeg;base64,${data}")).blob());
+        const c = new OffscreenCanvas(b.width, b.height).getContext("2d"); c.drawImage(b, 0, 0);
+        return Array.from(c.getImageData(Math.floor(b.width * ${mark[0]}), Math.floor(b.height * ${mark[1]}), 1, 1).data); })()` }, sessionId)).result?.value;
+    const red = (pixel) => pixel && pixel[0] > 180 && pixel[1] < 90 && pixel[2] < 90;
+    await sleep(300, undefined, { signal });
+    const watchFrom = stream.frames.length;
+    for (let i = 0; i < 10; i++) {
+      await evaluate("document.querySelector('#out').textContent = 'tick ' + Date.now(); 1"); // a repaint, so frames come
+      await sleep(200, undefined, { signal });
+    }
+    const watched = stream.frames.slice(watchFrom).filter((frame) => frame.meta && frame.jpeg);
+    assert.ok(watched.length > 0, "줌 뒤 2초 동안 프레임 없음");
+    for (const frame of watched) {
+      const { meta: m, jpeg } = frame;
+      const shape = Math.abs(jpeg.width / jpeg.height - m.deviceWidth / m.deviceHeight) / (m.deviceWidth / m.deviceHeight);
+      assert.ok(Math.abs(m.deviceWidth - css[0]) <= 2 && Math.abs(m.deviceHeight - css[1]) <= 2 && shape < 0.03 &&
+        (frame.source !== "screencast" || !fullWidth || jpeg.width >= fullWidth * 0.9),
+        `줌 뒤 프레임이 화면 전체가 아님 ${JSON.stringify({ source: frame.source, css, meta: m, jpeg, fullWidth })}`);
+    }
+    const lastShown = watched.filter((frame) => frame.data).at(-1);
+    const framePixel = lastShown && await pixelAt(lastShown.data);
+    assert.ok(red(framePixel), `줌 뒤 프레임이 화면 일부만 보임(오른쪽 아래 표지가 없음) ${JSON.stringify({ source: lastShown?.source, mark, pixel: framePixel })}`);
+    // A viewport shot asked the way Lair asks it shows the whole view too, not the top-left 1/zoom of it.
+    const shot = await request("page.screenshot", { tabId, format: "jpeg", quality: 70, maxWidth: fullWidth ?? 1600 });
+    await evaluate(`document.querySelector("#zoom-mark")?.remove(); 1`);
+    const shotJpeg = jpegSize(shot.data);
+    assert.ok(Math.abs(shotJpeg.width / shotJpeg.height - css[0] / css[1]) / (css[0] / css[1]) < 0.03,
+      `줌 뒤 page.screenshot 모양이 화면과 다름 ${JSON.stringify({ shotJpeg, css })}`);
+    const pixel = await pixelAt(shot.data);
+    assert.ok(red(pixel),
+      `줌 뒤 page.screenshot 이 화면 일부만 찍음(오른쪽 아래 표지가 없음) ${JSON.stringify({ shotJpeg, mark, pixel })}`);
+    // A stream started on a tab already zoomed reads the zoom at start (chrome.tabs.getZoom), not from onZoomChange.
+    await stream.stop();
+    stream = new Screencast(peer, tabId, 0);
+    stream.keepSize = true;
+    await stream.start(signal);
+    await evaluate("document.body.dataset.tick = String(Date.now()); 1");
+    const restart = await lastMeta(0);
+    assert.ok(Math.abs(restart.deviceWidth - css[0]) <= 2 && Math.abs(restart.deviceHeight - css[1]) <= 2,
+      `줌된 탭에서 새로 연 스트림 meta 가 CSS 크기와 다름 ${JSON.stringify({ css, restart })}`);
+    return JSON.stringify({ before: before.deviceWidth, zoom: zoomed, css, meta: { w: meta.deviceWidth, h: meta.deviceHeight, top: meta.offsetTop },
+      restart: restart.deviceWidth, watched: watched.length, image: watched.at(-1).jpeg, fullWidth, shot: shotJpeg });
+  } finally {
+    await stream?.stop().catch(() => {});
+    await request("tabs.close", { tabId }).catch(() => {});
+    // Closing the front tab may bring another tab forward; the checks after this one need the main tab in front.
+    await request("tabs.activate", { tabId: mainTabId, by: "user" }).catch(() => {});
+    close();
+  }
+}
+
 // PROTOCOL 2.6 stall path on a real renderer, two ways to stop screencast frames:
-// - sparse: everyNthFrame 600 on a 60 fps page, so the renderer is healthy but screencast frames are ~10 s apart
-//   and the screenshot fallback must fill in;
+// - sparse: everyNthFrame 600 on a 60 fps page, so the renderer is healthy but screencast frames are ~10 s apart.
+//   On the visible tab that already showed a frame no fallback screenshot may come (a shot on a painted page only
+//   repeats it, and with a clip it flashed the page; 2026-12-19). With a tab in front of it (hidden) the fallback
+//   must fill in;
 // - busy: a main-thread loop longer than LIMITS.shotTimeoutMs, so screenshots time out too and one
 //   screencast.stalled must come, then screencast frames once the page runs again.
 // (A DevTools Debugger.pause behaves like busy: no frames, no screenshot, stalled after ~3.7 s. Measured 2026-12-10.)
@@ -920,19 +1401,37 @@ async function stallCheck(context, tabId) {
   };
   const out = {};
 
+  const firstShot = (stream, from) => {
+    const shot = stream.frames.find(({ source, jpeg, time }) => source === "screenshot" && jpeg && time >= from);
+    if (!shot) return {};
+    const { jpeg, meta, time } = shot;
+    return { firstShotMs: Math.round(time - from), shotJpeg: jpeg,
+      shotMeta: { deviceWidth: meta.deviceWidth, deviceHeight: meta.deviceHeight },
+      aspectGap: Math.abs(jpeg.width / jpeg.height - meta.deviceWidth / meta.deviceHeight) };
+  };
+
   let stream = await watch("/anim?sparse", { everyNthFrame: 600 });
   const sparseAt = performance.now();
   await sleep(sparseMs, undefined, { signal });
   await stopStream(context);
-  out.sparse = { ms: sparseMs, ...phase(stream, sparseAt, Infinity) };
-  const shots = stream.frames.filter(({ source, jpeg }) => source === "screenshot" && jpeg);
-  if (shots.length) {
-    const { jpeg, meta, time } = shots[0];
-    Object.assign(out.sparse, {
-      firstShotMs: Math.round(time - sparseAt), shotJpeg: jpeg,
-      shotMeta: { deviceWidth: meta.deviceWidth, deviceHeight: meta.deviceHeight },
-      aspectGap: Math.abs(jpeg.width / jpeg.height - meta.deviceWidth / meta.deviceHeight),
-    });
+  out.sparse = { ms: sparseMs, ...phase(stream, sparseAt, Infinity), ...firstShot(stream, sparseAt) };
+  const firstFrameAt = stream.frames[0]?.time ?? Infinity;
+  out.sparse.shotsAfterFirstFrame = stream.frames.filter(({ source, time }) => source === "screenshot" && time > firstFrameAt).length;
+
+  await request("page.navigate", { tabId, url: origin + "/anim?sparse", waitUntil: "load" }, 8000);
+  const { tab: cover } = await request("tabs.open", { url: origin + "/form?cover", background: false });
+  try {
+    stream = new Screencast(peer, tabId, 0);
+    stream.keepSize = true;
+    context.stream = stream;
+    await stream.start(signal, { everyNthFrame: 600 });
+    const hiddenAt = performance.now();
+    await sleep(sparseMs, undefined, { signal });
+    await stopStream(context);
+    out.hidden = { ms: sparseMs, ...phase(stream, hiddenAt, Infinity), ...firstShot(stream, hiddenAt) };
+  } finally {
+    await request("tabs.close", { tabId: cover.tabId }).catch(() => {});
+    await request("tabs.activate", { tabId, by: "user" }).catch(() => {});
   }
 
   stream = await watch("/anim?busy");
@@ -947,13 +1446,73 @@ async function stallCheck(context, tabId) {
   out.busy = { ms: freezeMs, ...phase(stream, frozenAt + 300, thawedAt), after: phase(stream, thawedAt, Infinity).frames };
   context.stall = out;
 
-  assert.ok(out.sparse.shotJpeg, `screencast 프레임이 드문 동안 대체 스크린샷 없음 ${JSON.stringify(out)}`);
-  assert.ok(out.sparse.shotJpeg.width <= 1280 && out.sparse.shotJpeg.height <= 800, "대체 스크린샷이 기본 한도 1280x800 초과");
-  assert.ok(out.sparse.aspectGap < 0.02, `대체 스크린샷 비율과 meta 비율이 다름 ${JSON.stringify(out.sparse)}`);
-  assert.equal(out.sparse.stalled.length, 0, "대체 스크린샷이 되는데 stalled 를 보냄");
+  const brief = (part) => JSON.stringify({ ...part, shotJpeg: undefined });
+  assert.ok(Object.values(out.sparse.frames).reduce((a, b) => a + b, 0) > 0, `보이는 탭에서 프레임이 하나도 없음 ${brief(out.sparse)}`);
+  assert.equal(out.sparse.shotsAfterFirstFrame, 0, `보이는 탭이 이미 프레임을 보였는데 대체 스크린샷을 계속 찍음 ${brief(out.sparse)}`);
+  assert.equal(out.sparse.stalled.length, 0, "보이는 멀쩡한 탭에서 stalled 를 보냄");
+  assert.ok((out.hidden.frames.screenshot ?? 0) >= 2, `가려진(뒤쪽) 탭에서 대체 스크린샷이 이어지지 않음 ${brief(out.hidden)}`);
+  for (const [name, part] of [["sparse", out.sparse], ["hidden", out.hidden]]) {
+    if (!part.shotJpeg) continue;
+    assert.ok(part.shotJpeg.width <= 1280 && part.shotJpeg.height <= 800, `${name} 대체 스크린샷이 기본 한도 1280x800 초과`);
+    assert.ok(part.aspectGap < 0.02, `${name} 대체 스크린샷 비율과 meta 비율이 다름 ${brief(part)}`);
+  }
+  context.hiddenFallback = brief(out.hidden);
   assert.equal(out.busy.stalled.length, 1, `렌더러가 바쁜 동안 stalled 1번이어야 함 ${JSON.stringify(out.busy)}`);
   assert.equal(out.busy.stalled[0].reason, "unknown", "보이는 활성 탭이 멈췄으니 reason 은 unknown");
   assert.ok((out.busy.after.screencast ?? 0) > 0, `풀린 뒤 screencast 프레임 없음 ${JSON.stringify(out.busy)}`);
+  return JSON.stringify(out);
+}
+
+// page.screenshot while a screencast runs: every screencast frame must show the page as it is. A clip with scale < 1
+// (the old viewport shot on high-DPI, or maxWidth below the page width) painted the page shrunk into the top-left for
+// a frame, in the tab and in Lair (2026-12-19). maxWidth 400 forces a scaled shot on any screen.
+async function flashCheck(context, tabId) {
+  const { peer, origin, signal } = context;
+  const request = (method, params, timeoutMs) => peer.request(method, params, timeoutMs, signal);
+  await request("page.navigate", { tabId, url: origin + "/solid", waitUntil: "load" }, 8000);
+  const stream = new Screencast(peer, tabId, 0);
+  stream.keepData = true;
+  context.stream = stream;
+  await stream.start(signal);
+  await sleep(500, undefined, { signal });
+  const shots = [];
+  for (let i = 0; i < 6; i++) {
+    const shot = await request("page.screenshot", { tabId, maxWidth: 400 });
+    shots.push(jpegSize(shot.data));
+    await sleep(150, undefined, { signal });
+  }
+  await sleep(300, undefined, { signal });
+  await stopStream(context);
+  const seen = (await request("page.evaluate", { tabId, expression: "__seen.slice(0, 6)" })).value;
+  const corners = async (frames) => {
+    const out = [];
+    for (let i = 0; i < frames.length; i += 10) {
+      const list = frames.slice(i, i + 10).map(({ data }) => data);
+      const { value } = await request("page.evaluate", { tabId, expression: `__corners(${JSON.stringify(list)})`, awaitPromise: true }, 15000);
+      out.push(...value);
+    }
+    return out.filter((corner) => corner !== "corner");
+  };
+  const frames = stream.frames.filter(({ source, data }) => source === "screencast" && data);
+  assert.ok(frames.length >= 5, `screencast 프레임이 너무 적음 ${frames.length}`);
+  const moved = await corners(frames);
+
+  // A still page: whatever frames come (the first screencast frame, fallback screenshots) show the page unmoved.
+  await request("page.navigate", { tabId, url: origin + "/solid?still", waitUntil: "load" }, 8000);
+  const still = new Screencast(peer, tabId, 0);
+  still.keepData = true;
+  context.stream = still;
+  await still.start(signal);
+  await sleep(4000, undefined, { signal });
+  await stopStream(context);
+  const stillFrames = still.frames.filter(({ data }) => data);
+  const stillMoved = await corners(stillFrames);
+  const out = { frames: frames.length, moved: moved.length, samples: moved.slice(0, 3), shots: shots.slice(0, 2), seen,
+    still: { frames: stillFrames.map(({ source }) => source[0]).join(""), moved: stillMoved.slice(0, 3) } };
+  assert.equal(moved.length, 0, `스크린샷 동안 페이지가 줄어든 프레임 ${JSON.stringify(out)}`);
+  assert.deepEqual(seen, [], `스크린샷 동안 페이지가 크기·배율 바뀜을 봄 ${JSON.stringify(out)}`);
+  assert.equal(stillMoved.length, 0, `멈춘 페이지 프레임에서 페이지가 줄어듦 ${JSON.stringify(out)}`);
+  assert.ok(shots.every(({ width }) => width <= 400), `maxWidth 400 을 넘은 스크린샷 ${JSON.stringify(shots)}`);
   return JSON.stringify(out);
 }
 
@@ -1178,6 +1737,98 @@ async function fillUploadCheck(context, tabId) {
     assert.deepEqual(await evaluate("window.__fileEvents"), ["input:a.txt/3,b.txt/4", "change:a.txt/3,b.txt/4"], "input·change 이벤트와 파일");
   } finally { rmSync(folder, { recursive: true, force: true }); }
   return "input·textarea·contenteditable·값 추적 칸 지우기, upload 두 파일 input·change, 빈 목록·단일 칸·파일 칸 아님 bad_params, ref_not_found, document_changed";
+}
+
+// PROTOCOL 2.5 page.type on date, time, color and range inputs: the value is set and read back, and a value the
+// field did not keep (invalid, clamped, put back by the page) is bad_params, not a silent success.
+async function valueInputCheck(context, tabId) {
+  const { peer, origin, signal } = context;
+  const request = (method, params, timeoutMs) => peer.request(method, params, timeoutMs, signal);
+  const evaluate = async (expression) => (await request("page.evaluate", { tabId, expression })).value;
+  await request("page.navigate", { tabId, url: origin + "/values", waitUntil: "load" }, 8000);
+  const { elements } = await request("page.read", { tabId });
+  const ref = (name) => {
+    const found = elements.find(element => element.name === name);
+    assert.ok(found?.ref, `"${name}" ref 필요`);
+    return found.ref;
+  };
+  const value = (id) => evaluate("document.querySelector('#" + id + "').value");
+  for (const [name, id, text, want] of [
+    ["Time", "time", "2:30 PM", "14:30"], ["Date", "date", "2026/1/5", "2026-01-05"],
+    ["Local", "local", "2026-12-19 08:15:00", "2026-12-19T08:15"], ["Color", "color", "#ABC", "#aabbcc"], ["Range", "range", "7.0", "7"],
+  ]) {
+    await request("page.type", { tabId, ref: ref(name), text, clear: true });
+    assert.equal(await value(id), want, `${name}: 넣은 값`);
+  }
+  // No ref: the focused field.
+  await request("page.evaluate", { tabId, expression: "document.querySelector('#time').focus(); 1" });
+  await request("page.type", { tabId, text: "09:05" });
+  assert.equal(await value("time"), "09:05", "ref 없는 time 칸");
+  const events = await evaluate("window.__valueEvents");
+  for (const id of ["time", "date", "local", "color", "range"]) {
+    assert.ok(events.includes(id + ":input:true") && events.includes(id + ":change:true"), `${id}: input·change 이벤트 ${events}`);
+  }
+  // A value the browser would empty, clamp or round leaves the field as it was; a page that changes it back is caught
+  // on the read back. A disabled or read-only field is refused whatever its type.
+  for (const [name, id, text, kept] of [["Time", "time", "soon", "09:05"], ["Range", "range", "42", "7"], ["Range", "range", "6.5", "7"],
+    ["Stubborn", "stubborn", "14:30", "01:00"], ["Locked", "locked", "04:00", "03:00"], ["Off", "off", "x", "keep"]]) {
+    // clear:true as Lair's fill sends it: a refused value must not have emptied the field first (2026-12-19).
+    const failed = await rawRequest(context, "page.type", { tabId, ref: ref(name), text, clear: true });
+    assert.equal(failed.error?.code, "bad_params", `${name} "${text}": ${failed.error?.code} ${failed.error?.message}`);
+    if (failed.error?.data) assert.equal(failed.error.data.value, kept, `${name}: 오류의 남은 값`);
+    assert.equal(await value(id), kept, `${name}: 남은 값`);
+  }
+  // A refused fill after a good one keeps the good value (Lair fills with clear:true).
+  await request("page.type", { tabId, ref: ref("Date"), text: "2026-01-05", clear: true });
+  const refused = await rawRequest(context, "page.type", { tabId, ref: ref("Date"), text: "next tuesday", clear: true });
+  assert.equal(refused.error?.code, "bad_params", `Date "next tuesday": ${refused.error?.code}`);
+  assert.equal(refused.error?.data?.value, "2026-01-05", "Date: 오류의 남은 값");
+  assert.equal(await value("date"), "2026-01-05", "거절된 채움이 앞 값을 지움");
+  // clear:true with no text still empties a value field.
+  await request("page.type", { tabId, ref: ref("Date"), text: "", clear: true });
+  assert.equal(await value("date"), "", "clear:true 빈 글은 날짜 칸을 비움");
+  // Typing nothing into a value field sets nothing.
+  await request("page.type", { tabId, ref: ref("Range"), text: "" });
+  assert.equal(await value("range"), "7", "빈 글은 범위 칸을 그대로 둠");
+  await request("page.type", { tabId, ref: ref("Text"), text: "bc" });
+  assert.equal(await value("text"), "bc", "글 칸은 그대로 insertText");
+  return "time·date·datetime-local(초 붙은 값)·color·range 값 넣기와 input·change, ref 없는 초점 칸, 틀린 값·잘릴 값·반올림될 값은 clear:true 여도 안 건드리고 bad_params, 거절 뒤 앞 값 남음, clear 빈 글은 비움, 페이지가 되돌린 값·읽기 전용·꺼진 칸 bad_params, 빈 글 그대로, 글 칸 insertText";
+}
+
+// PROTOCOL 2.5 page.read selector: only that element and what is inside it (its shadow roots too), all old refs gone,
+// a bad selector bad_params and no match ref_not_found before anything changes.
+async function readSelectorCheck(context, tabId) {
+  const { peer, origin, signal } = context;
+  const request = (method, params, timeoutMs) => peer.request(method, params, timeoutMs, signal);
+  await request("page.navigate", { tabId, url: origin + "/values", waitUntil: "load" }, 8000);
+  await request("page.evaluate", { tabId, expression: `document.body.insertAdjacentHTML("beforeend",
+    '<section id="box"><p>inside words</p><button>In</button><div id="host"></div></section><p>outside words</p><button>Out</button>');
+    document.querySelector('#host').attachShadow({ mode: 'open' }).innerHTML = '<button>Shadow in</button>'; 1` });
+  const whole = await request("page.read", { tabId });
+  const timeRef = whole.elements.find((element) => element.name === "Time")?.ref;
+  const outRef = whole.elements.find((element) => element.name === "Out")?.ref;
+  assert.ok(timeRef && outRef && whole.text.includes("outside words"), "전체 읽기");
+  for (const [selector, code] of [["[", "bad_params"], ["#nope", "ref_not_found"]]) {
+    const failed = await rawRequest(context, "page.read", { tabId, selector });
+    assert.equal(failed.error?.code, code, `selector ${selector}: ${failed.error?.code}`);
+    assert.equal(failed.error?.data?.selector, selector);
+  }
+  // A refused read leaves the refs as they were.
+  await request("page.click", { tabId, ref: timeRef });
+  const scoped = await request("page.read", { tabId, selector: "#box" });
+  const names = scoped.elements.map((element) => element.name);
+  assert.deepEqual(names, ["In", "Shadow in"], `범위 안 요소만: ${names}`);
+  assert.ok(scoped.text.includes("inside words") && !scoped.text.includes("outside words"), `범위 글: ${scoped.text.slice(0, 80)}`);
+  assert.ok(scoped.documentId, "documentId 필요");
+  // Every ref of the whole read is stale now, the low numbers too: none may name an element of the scope.
+  const wholeRefs = whole.elements.map((element) => element.ref);
+  assert.ok(scoped.elements.every((element) => !wholeRefs.includes(element.ref)), `범위 ref 가 옛 ref 와 겹침: ${scoped.elements.map((e) => e.ref)}`);
+  for (const ref of [wholeRefs[0], timeRef, outRef]) {
+    const stale = await rawRequest(context, "page.click", { tabId, ref });
+    assert.equal(stale.error?.code, "ref_not_found", `옛 ref ${ref}: ${stale.error?.code}`);
+  }
+  await request("page.click", { tabId, ref: scoped.elements[0].ref });
+  return `범위 요소 ${names.length}개(그림자 루트 포함)·범위 글, 틀린 셀렉터 bad_params, 없음 ref_not_found, 옛 ref(e1 포함) 무효`;
 }
 
 // PROTOCOL 2.5 page.read fields (type, autocomplete, multiple, draggable, hidden file input) and page.select.

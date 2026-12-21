@@ -1,10 +1,14 @@
 // PROTOCOL 2.9 "send to a Lair conversation": context menu, keyboard command and popup button.
 
 import type { Share, ShareFailure, ShareKind } from "../protocol";
+import { withoutMark } from "./mark";
 import { BridgeError, E, LIMITS, M, STORE } from "../protocol";
 import { borrow, send } from "../cdp";
 import { cleanUrl, imagePlan, oneLine, sniffImage, tidyMarkdown } from "../compute/share";
+import { tabUrl } from "../compute/misc";
 import { collectSelection, fetchImage, imageAlt, linkText } from "../injected/collectShare";
+import { showShare } from "./badge";
+import { toBase64 } from "./image";
 import { invoke } from "./page";
 
 type Request = (method: string, params: object, timeoutMs: number) => Promise<unknown>;
@@ -35,13 +39,6 @@ function createMenus() {
     add(MENU.page, "menuSharePage", ["page", "selection", "link", "image"]);
     add(MENU.screenshot, "menuShareScreenshot", ["page", "selection", "link", "image"]);
   });
-}
-
-async function toBase64(blob: Blob): Promise<string> {
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  let text = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(text);
 }
 
 async function fromBase64(data: string, mime = "application/octet-stream"): Promise<Blob> {
@@ -102,7 +99,7 @@ async function readImage(tabId: number, src: string, own: boolean): Promise<{ bl
 }
 
 async function collect(ask: ShareAsk, tab: chrome.tabs.Tab): Promise<Share> {
-  const base: Share = { kind: ask.kind, tabId: ask.tabId, url: cleanUrl(tab.url ?? ""), title: tab.title ?? "" };
+  const base: Share = { kind: ask.kind, tabId: ask.tabId, url: cleanUrl(tabUrl(tab)), title: tab.title ?? "" };
   const mainFrame = !ask.frameId;
   switch (ask.kind) {
     case "page": return base;
@@ -143,7 +140,7 @@ async function collect(ask: ShareAsk, tab: chrome.tabs.Tab): Promise<Share> {
     }
     case "screenshot": {
       return borrow(ask.tabId, async () => {
-        const shot = await send(ask.tabId, "Page.captureScreenshot", { format: "png" });
+        const shot = await withoutMark(ask.tabId, () => send(ask.tabId, "Page.captureScreenshot", { format: "png" }));
         return { ...base, image: await shapeImage(await fromBase64(shot.data, "image/png"), shot.data) };
       });
     }
@@ -154,27 +151,17 @@ function failureOf(error: unknown): ShareFailure {
   if (error instanceof ShareFail) return error.reason;
   // Codes only (PROTOCOL 2.9): the message Lair sends is never read.
   if (error instanceof BridgeError && error.code === E.unknownMethod) return "old_lair";
+  if (error instanceof BridgeError && error.code === E.lairNotReady) return "not_ready";
   return "failed"; // share_failed, timeout and anything else
 }
 
 /** PROTOCOL 2.9. connected: whether Lair answered hello on this link; request: an extension -> Lair request. */
 export function installShare(connected: () => boolean, request: Request) {
-  let badgeTimer: ReturnType<typeof setTimeout> | undefined;
-  const badge = (text: string, ms?: number) => {
-    clearTimeout(badgeTimer);
-    badgeTimer = undefined;
-    void chrome.action.setBadgeText({ text }).catch(() => {});
-    if (ms) badgeTimer = setTimeout(() => {
-      badgeTimer = undefined;
-      void chrome.action.setBadgeText({ text: "" }).catch(() => {});
-    }, ms);
-  };
-
   async function share(ask: ShareAsk): Promise<ShareFailure | null> {
     try {
       if (!connected()) throw new ShareFail("not_connected");
       const tab = await chrome.tabs.get(ask.tabId).catch(() => undefined);
-      if (!tab || !isWeb(tab.url)) throw new ShareFail("unsupported");
+      if (!tab || !isWeb(tabUrl(tab))) throw new ShareFail("unsupported");
       const payload = await collect(ask, tab);
       try {
         await request(M.share, payload, LIMITS.shareTimeoutMs);
@@ -195,11 +182,11 @@ export function installShare(connected: () => boolean, request: Request) {
     const reason = await share(ask);
     if (!reason) {
       await chrome.storage.session.remove(STORE.shareFailure).catch(() => {});
-      badge("OK", LIMITS.shareBadgeMs);
+      showShare("sent");
       return;
     }
     await chrome.storage.session.set({ [STORE.shareFailure]: { reason, at: Date.now() } }).catch(() => {});
-    badge("!");
+    showShare("failed");
     await chrome.action.openPopup().catch(() => {}); // not every browser lets an extension open it; the badge stays
   }
 
@@ -221,7 +208,7 @@ export function installShare(connected: () => boolean, request: Request) {
     if (!(kind in MENU) || typeof message.tabId !== "number") return;
     void share({ kind, tabId: message.tabId, srcUrl: message.srcUrl, linkUrl: message.linkUrl,
       selectionText: message.selectionText }).then(reason => {
-      if (!reason) { badge(""); void chrome.storage.session.remove(STORE.shareFailure).catch(() => {}); }
+      if (!reason) { showShare(null); void chrome.storage.session.remove(STORE.shareFailure).catch(() => {}); }
       reply(reason ? { ok: false, reason } : { ok: true });
     });
     return true;

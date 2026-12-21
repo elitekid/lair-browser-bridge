@@ -3,7 +3,8 @@ import type { EndReason } from "./screencast";
 import { saveRun } from "../run";
 import { pageState, serialIds, attachSettled, ensureAttached, forget, getTab, onDetach, onEvent, updateIds } from "../cdp";
 import { inheritsOpener, toTabInfo } from "../compute/misc";
-import { BridgeError, E, LIMITS, M, STORE } from "../protocol";
+import { BridgeError, E, LIMITS, M, POPUP, STORE } from "../protocol";
+import { beforeDetach } from "./mark";
 import { creatingWindow, ensureWindow, groupLairTab, takeInitialTab } from "./window";
 
 type Assignment = TabAssignments[number];
@@ -190,6 +191,50 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
     stop(tabId, reason === "target_closed" ? "tab_closed" : "detached");
     emit(M.tabDetached, { tabId, reason });
   });
+
+  // One detach per tab at a time: a second call (Disconnect pressed again, or tab.detach meanwhile) waits for the first.
+  const detaching = new Map<number, Promise<void>>();
+  function detach(tabId: number): Promise<void> {
+    const running = detaching.get(tabId);
+    if (running) return running;
+    const done = detachNow(tabId).finally(() => detaching.delete(tabId));
+    detaching.set(tabId, done);
+    return done;
+  }
+
+  async function detachNow(tabId: number) {
+    await getTab(tabId);
+    await attachSettled(tabId);
+    await beforeDetach(tabId);
+    try { await chrome.debugger.detach({ tabId }); }
+    catch (error) {
+      // A tab kept attached across a reload of this extension (src/run.ts) is attached again only by its next command.
+      // A tab a handed-over tab opened is in its conversation before any command attached it: let it go all the same.
+      const stored = await chrome.storage.session.get([STORE.attachedTabs, STORE.assignments]);
+      const listed = stored[STORE.attachedTabs];
+      const handedOver = (stored[STORE.assignments] as TabAssignments | undefined)?.[tabId]?.transferred;
+      if (!handedOver && (!Array.isArray(listed) || !listed.includes(tabId))) {
+        throw new BridgeError(E.notAttached, String(error).slice(0, LIMITS.errorTextMaxChars));
+      }
+    }
+    stop(tabId, "detached");
+    await assign(tabId, undefined, true);
+    await forget(tabId);
+  }
+
+  // The popup's Disconnect (an extension page only): the same as the debugging bar's Cancel, which a detach this
+  // extension makes itself does not fire (chrome.debugger.onDetach), so tab.detached is sent here.
+  chrome.runtime.onMessage.addListener((message, sender, reply) => {
+    if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL("")) || message?.method !== POPUP.stopTab) return;
+    const tabId = message.tabId;
+    if (typeof tabId !== "number") return;
+    const joined = detaching.has(tabId); // the detach already running reports itself
+    void detach(tabId).then(() => {
+      if (!joined) emit(M.tabDetached, { tabId, reason: "canceled_by_user" });
+      reply({ ok: true });
+    }, error => { warn(error); reply({ ok: false }); });
+    return true;
+  });
   chrome.tabs.onRemoved.addListener((tabId, { windowId }) => {
     clearActive(windowId, tabId);
     for (let i = windowOpens.length - 1; i >= 0; i--) if (windowOpens[i].parent === tabId) windowOpens.splice(i, 1);
@@ -265,7 +310,8 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
         if (tab?.id === undefined) throw new BridgeError(E.noTab, "Missing tab id");
         if (conversation) await assign(tab.id, { conversation });
         await updateIds(STORE.ownedTabs, tab.id, true);
-        await groupLairTab(windowId, tab.id, tab.groupId);
+        // The reused first tab was grouped with its window; if a person took it out, it stays out (PROTOCOL 3).
+        if (!reuse) await groupLairTab(windowId, tab.id, tab.groupId);
         return { tab: (await flags())(await getTab(tab.id)) };
       });
       opening = result.then(() => {}, () => {});
@@ -294,22 +340,7 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
       return {};
     },
     [M.tabDetach]: async ({ tabId }) => {
-      await getTab(tabId);
-      await attachSettled(tabId);
-      try { await chrome.debugger.detach({ tabId }); }
-      catch (error) {
-        // A tab kept attached across a reload of this extension (src/run.ts) is attached again only by its next command.
-        // A tab a handed-over tab opened is in its conversation before any command attached it: let it go all the same.
-        const stored = await chrome.storage.session.get([STORE.attachedTabs, STORE.assignments]);
-        const listed = stored[STORE.attachedTabs];
-        const handedOver = (stored[STORE.assignments] as TabAssignments | undefined)?.[tabId]?.transferred;
-        if (!handedOver && (!Array.isArray(listed) || !listed.includes(tabId))) {
-          throw new BridgeError(E.notAttached, String(error).slice(0, LIMITS.errorTextMaxChars));
-        }
-      }
-      stop(tabId, "detached");
-      await assign(tabId, undefined, true);
-      await forget(tabId);
+      await detach(tabId);
       return {};
     },
   };

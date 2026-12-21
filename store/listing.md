@@ -48,12 +48,13 @@ Certify all three:
 - I do not use or transfer user data for purposes that are unrelated to my item's single purpose.
 - I do not use or transfer user data to determine creditworthiness or for lending purposes.
 
-Privacy policy URL: https://lair.one/browser-bridge/privacy
+Privacy policy URL: https://lair.one/privacy
 
 ## Other fields
 
 - Category: Developer Tools (Chrome and Edge).
 - Language: English (default), Korean.
 - Homepage / support URL: https://github.com/elitekid/lair-browser-bridge (issues: https://github.com/elitekid/lair-browser-bridge/issues)
+- Support email (Edge support contact, Chrome contact): hello@lair.one
 - Visibility: Public.
 - Pricing: Free.

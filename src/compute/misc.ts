@@ -17,14 +17,20 @@ export type ChromeTabLike = {
   favIconUrl?: string;
 };
 
-/** chrome tab → TabInfo. An empty or missing url falls back to pendingUrl, then "". status "complete" only when status === "complete". favIconUrl only when non-empty.
+/** A tab's address: url, or pendingUrl when url is empty or missing, else "". Windows Chrome can leave the first tab
+ * opened with the browser at url "" and pendingUrl set even after the page has loaded (status "complete"). */
+export function tabUrl(t: { url?: string; pendingUrl?: string }): string {
+  return t.url || t.pendingUrl || "";
+}
+
+/** chrome tab → TabInfo. url is tabUrl(t). status "complete" only when status === "complete". favIconUrl only when non-empty.
  * openerTabId only from `opener` (the parent matched by Page.windowOpen), never Chrome's own openerTabId on `t`. */
 export function toTabInfo(t: ChromeTabLike, attached: boolean, lairOwned: boolean, opener?: number): TabInfo | null {
   if (t.id === undefined) return null;
   return {
     tabId: t.id,
     windowId: t.windowId,
-    url: t.url || t.pendingUrl || "",
+    url: tabUrl(t),
     title: t.title ?? "",
     active: t.active,
     attached,

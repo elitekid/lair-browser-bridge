@@ -1,7 +1,8 @@
 // Toolbar popup: connection status + tabs Lair holds. Plain DOM.
 
-import { LIMITS, M, STORE } from "../protocol";
+import { LIMITS, M, POPUP, STORE } from "../protocol";
 import type { ConnState, ShareFailure } from "../protocol";
+import { tabUrl } from "../compute/misc";
 
 const RELEASES_URL = "https://lair.one/#install";
 const t = (key: string, subs?: string | string[]): string => chrome.i18n.getMessage(key, subs) || key;
@@ -49,7 +50,7 @@ function renderRow(tab: chrome.tabs.Tab, owned: boolean, attached: boolean): HTM
   icon.addEventListener("error", () => (icon.style.visibility = "hidden"));
 
   const text = el("div", "text");
-  text.append(el("div", "title", tab.title || tab.url || ""), el("div", "host", host(tab.url ?? "")));
+  text.append(el("div", "title", tab.title || tabUrl(tab)), el("div", "host", host(tabUrl(tab))));
 
   const badges = el("div", "badges");
   if (owned) badges.append(el("span", "badge", t("badgeLair")));
@@ -62,7 +63,19 @@ function renderRow(tab: chrome.tabs.Tab, owned: boolean, attached: boolean): HTM
     void chrome.windows.update(tab.windowId, { focused: true });
     window.close();
   });
-  return row;
+  if (!attached || tab.id === undefined) return row;
+  // Letting go of the tab is the same as the debugging bar's Cancel; the list redraws from storage when it is done.
+  const item = el("div", "item");
+  const stop = el("button", "stop", t("disconnect"));
+  stop.type = "button";
+  stop.title = t("disconnectTitle");
+  stop.addEventListener("click", () => {
+    stop.disabled = true;
+    void chrome.runtime.sendMessage({ method: POPUP.stopTab, tabId: tab.id }).catch(() => undefined)
+      .then((answer: { ok?: boolean } | undefined) => { if (!answer?.ok) stop.disabled = false; });
+  });
+  item.append(row, stop);
+  return item;
 }
 
 async function renderTabs(owned: number[], attached: number[]): Promise<void> {
@@ -90,6 +103,7 @@ const SHARE_TEXT: Record<ShareFailure, string> = {
   unsupported: "shareUnsupported",
   empty: "shareEmpty",
   old_lair: "shareOldLair",
+  not_ready: "shareNotReady",
   failed: "shareFailed",
 };
 
@@ -100,13 +114,12 @@ async function share(): Promise<void> {
     { reason: ShareFailure; at: number } | undefined;
   if (last) {
     if (Date.now() - last.at < LIMITS.shareFailureShowMs) result.textContent = t(SHARE_TEXT[last.reason] ?? "shareFailed");
-    void chrome.storage.session.remove(STORE.shareFailure);
+    void chrome.storage.session.remove(STORE.shareFailure); // the service worker takes the "!" badge off (badge.ts)
   }
-  void chrome.action.setBadgeText({ text: "" });
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   const button = $<HTMLButtonElement>("sharePage");
   button.textContent = t("sharePage");
-  button.hidden = !(tab?.id !== undefined && /^https?:/i.test(tab.url ?? ""));
+  button.hidden = !(tab?.id !== undefined && /^https?:/i.test(tab ? tabUrl(tab) : ""));
   $("share").hidden = button.hidden && !result.textContent;
   button.onclick = async () => {
     button.disabled = true;

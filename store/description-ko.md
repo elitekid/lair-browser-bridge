@@ -6,7 +6,7 @@
 
 참고: 짧은 설명은 확장 안 문구(`extDescription`)와 같아야 해서 둘을 함께 고친다. 짧은 설명·긴 설명·팝업 문구는 모두 합쇼체로 쓰고, 행동을 권하는 문장만 '~하세요'를 쓴다(2026-12-10 문체 결정, Lair `docs/notes/ui-voice-2026-10-04.md`). 영문 이름 뒤 조사는 붙여 쓴다('Lair가').
 
-Lair 주소: Lair 저장소(github.com/elitekid/lair)는 비공개라 공개 사이트 https://lair.one/ 을 쓴다(우리 도메인이라 호스팅을 옮겨도 스토어 재제출이 필요 없다). 제출 전에 거기서 Lair를 실제로 내려받을 수 있어야 한다.
+Lair 주소: 공개 사이트 https://lair.one/ 을 쓴다(우리 도메인이라 호스팅을 옮겨도 스토어 재제출이 필요 없다). 내려받기는 https://lair.one/#install.
 
 ## 자세한 설명
 
@@ -21,7 +21,8 @@ Lair Browser Bridge는 이 브라우저를 같은 컴퓨터의 Lair 데스크톱
 - Lair 안에서 그 탭 화면을 실시간으로 보고 내 마우스·키보드로 조작할 수 있습니다.
 - AI가 여는 탭은 따로 뜨는 "Lair" 창과 탭 그룹에 열리므로 쓰던 탭을 건드리지 않습니다.
 - 오른쪽 클릭 메뉴·단축키(Alt+Shift+L)·팝업에서 고른 글·이미지·링크·페이지·보이는 화면 캡처를 Lair 대화로 보낼 수 있습니다.
-- 도구 막대 팝업에서 Lair 연결 상태와 Lair가 쓰는 탭을 볼 수 있습니다.
+- Lair가 쓰는 탭에는 얇은 파란 테두리와 "Lair 사용 중" 꼬리표가 붙고, 도구 막대 아이콘에 배지가 붙습니다.
+- 도구 막대 팝업에서 Lair 연결 상태와 Lair가 쓰는 탭을 보고 연결을 끊을 수 있습니다.
 
 필요한 것
 - 크롬 계열 브라우저: Chrome, Edge, Brave, 네이버 웨일, Vivaldi, Chromium(macOS·Windows·Linux)
@@ -36,6 +37,7 @@ Lair Browser Bridge는 이 브라우저를 같은 컴퓨터의 Lair 데스크톱
 - Lair가 실행 중이면 로그인된 탭을 포함해 어떤 탭이든 읽고 조작할 수 있습니다. 믿을 수 있는 Lair 앱이 설치된 컴퓨터에만 설치하세요.
 
 오픈 소스(Apache-2.0): https://github.com/elitekid/lair-browser-bridge
-개인정보 처리방침: https://lair.one/browser-bridge/privacy
+개인정보 처리방침: https://lair.one/privacy
+문의: hello@lair.one
 
 ---

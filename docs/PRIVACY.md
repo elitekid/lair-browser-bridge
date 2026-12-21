@@ -14,7 +14,7 @@ What the extension does with data:
 - It keeps runtime state in `chrome.storage.session` (connection status, IDs of tabs Lair opened or attached to, the Lair window ID, the ID of the Lair conversation each such tab belongs to, and the reason the last "Send to Lair" failed), which is cleared when the browser closes. In `chrome.storage.local` it keeps only a random install ID and, so Lair keeps its tabs when the extension is updated or reloaded, a copy of a random ID for the current browser run and those tab and window IDs with the browser's internal IDs for the same tabs; the copy is ignored and replaced after the browser restarts. No page content, history or personal data is stored, and nothing is synced.
 - It has no analytics, no ads, no tracking and no content scripts. It does not sell or share data with third parties.
 
-What happens after data reaches the Lair app is covered by the Lair app's own privacy policy (https://elitekid.github.io/lair-site/privacy/). For example, Lair may pass page content to an AI service the user chose in Lair.
+What happens after data reaches the Lair app is covered by the Lair app's own privacy policy (https://lair.one/privacy). For example, Lair may pass page content to an AI service the user chose in Lair.
 
 Control: Press Cancel on the browser's "is debugging this browser" bar to detach a tab, quit Lair to stop all access, or uninstall the extension.
 
@@ -30,7 +30,7 @@ Contact: https://github.com/elitekid/lair-browser-bridge/issues
 - `chrome.storage.session`에 실행 중 상태(연결 상태, Lair가 열었거나 붙은 탭 ID, Lair 창 ID, 그 탭이 속한 Lair 대화 ID, 마지막 'Lair로 보내기'가 실패한 까닭)를 두며, 브라우저를 닫으면 지워집니다. `chrome.storage.local`에는 무작위 설치 ID와, 확장이 업데이트되거나 다시 불러와져도 Lair가 탭을 이어 쓰도록 이번 브라우저 실행의 무작위 ID와 같은 탭·창 ID를 브라우저 내부 탭 ID와 함께 적은 사본만 둡니다. 이 사본은 브라우저를 다시 켜면 쓰지 않고 새로 바뀝니다. 페이지 내용·방문 기록·개인 정보는 저장하지 않고, 동기화하지 않습니다.
 - 분석·광고·추적 도구와 콘텐츠 스크립트가 없습니다. 데이터를 팔거나 제3자와 나누지 않습니다.
 
-데이터가 Lair 앱에 닿은 뒤의 처리는 Lair 앱의 개인정보 처리방침(https://elitekid.github.io/lair-site/privacy/)을 따릅니다. 예를 들어 Lair는 사용자가 Lair에서 고른 AI 서비스에 페이지 내용을 넘길 수 있습니다.
+데이터가 Lair 앱에 닿은 뒤의 처리는 Lair 앱의 개인정보 처리방침(https://lair.one/privacy)을 따릅니다. 예를 들어 Lair는 사용자가 Lair에서 고른 AI 서비스에 페이지 내용을 넘길 수 있습니다.
 
 끄는 법: 브라우저의 "디버깅 중" 표시줄에서 "취소"를 누르면 그 탭이 끊기고, Lair를 끄면 모든 접근이 멈추며, 확장을 지우면 연결이 사라집니다.
 

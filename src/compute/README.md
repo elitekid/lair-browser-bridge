@@ -20,9 +20,12 @@ inputs and outputs plain JSON-serialisable data. When a function's name, argumen
 | frame.ts | `base64Bytes` | base64 string | decoded byte count |
 | frame.ts | `adjustForFrameBytes` | `FrameParams`, bytes, limit? | new `FrameParams` or null |
 | frame.ts | `fitScale` | cssWidth, maxWidth | scale ≤ 1 |
-| frame.ts | `screenshotPlan` | format, quality, fullPage, maxWidth, maxHeight?, viewport `{x,y,width,height}`, content, deviceScale | `{ params, width, height }` (image in CSS px) |
+| frame.ts | `screenshotPlan` | format, quality, fullPage, maxWidth, maxHeight?, viewport `{x,y,width,height}`, content, deviceScale | `{ params, width, height }` (expected image in CSS px; no clip unless fullPage) |
+| frame.ts | `shotResize` | `{ width, height, deviceScale, maxWidth, maxHeight? }` (decoded image in device px) | `{ width, height, resize }` (CSS px within the limits; resize false = keep the bytes) |
+| frame.ts | `zoomedMeta` | screencast frame meta (DIP sizes), browser zoom factor | meta with deviceWidth/Height and offsetTop in CSS px (same object when zoom is 1) |
 | flow.ts | `initialFlow` / `flowOnFrame` / `flowOnAck` / `flowOnTick` | `FlowState`, frame or frameId, now, `{ maxUnacked, minIntervalMs }` | `{ state, send }` |
 | stall.ts | `stallAction` | `StallInput` | `"none" \| "screenshot" \| "report_stalled"` |
+| stall.ts | `fallbackShot` | `{ shown, visibility (string or null), stalledReported }` | boolean (take the fallback screenshot) |
 | stall.ts | `stallReason` | window state, tab active | `StallReason` |
 | stats.ts | `initialStats` / `statsOnSent` / `statsReport` | `StatsState`, bytes, source, now | state, `{ fps, avgBytes, source }` |
 | input.ts | `keyDefinition` | DOM key name | `KeyDef` |
@@ -31,9 +34,12 @@ inputs and outputs plain JSON-serialisable data. When a function's name, argumen
 | input.ts | `humanKeyEvent` | `InputKeyParams` | CDP key event |
 | input.ts | `humanMouseEvent` | `InputMouseParams` | CDP mouse event |
 | input.ts | `clickEvents` | x, y, button, clickCount | CDP mouse events |
+| input.ts | `fieldValue` | input type, text | value to set (HTML value form) or null (type the text) |
+| input.ts | `valueInputTypes` (constant) | - | input types `fieldValue` sets as a value; `page.type` does not clear them first |
 | input.ts | `pointerPath` | from `{x,y}` or null, to `{x,y}`, steps | intermediate points (excludes `to`) |
 | browser.ts | `identifyBrowser` | `BrowserSignals` (brands, fullVersionList?, userAgent, braveApi, vivaldiWindow) | `{ name, version, engineVersion }` (PROTOCOL 2.3) |
 | misc.ts | `backoffMs` | attempt | delay ms |
+| misc.ts | `tabUrl` | `{ url?, pendingUrl? }` | url, else pendingUrl, else "" |
 | misc.ts | `toTabInfo` | chrome tab fields, attached, lairOwned, opener? (parent tabId) | `TabInfo` or null |
 | misc.ts | `checkParams` | params, spec | error message or null |
 | misc.ts | `documentMismatch` | `{ expectOrigin?, expectDocumentId? }`, `{ url, documentId }` | `{ origin, documentId }` or null |

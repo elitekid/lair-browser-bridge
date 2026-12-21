@@ -1,4 +1,4 @@
-import { BridgeError, DEFAULTS, E, LIMITS, M, STORE } from "../protocol";
+import { BridgeError, DEFAULTS, E, LIMITS, MARK_GROUP, M, STORE } from "../protocol";
 import { saveRun } from "../run";
 
 const initialTab = STORE.lairInitialTabId;
@@ -24,12 +24,42 @@ export function installWindows() {
   });
 }
 
-export async function groupLairTab(windowId: number, tabId: number, currentGroupId: number) {
-  const [group] = await chrome.tabGroups.query({ windowId, title: "Lair" });
-  const groupId = group && currentGroupId === group.id ? group.id :
-    await chrome.tabs.group(group ? { tabIds: tabId, groupId: group.id } :
-      { tabIds: tabId, createProperties: { windowId } });
-  if (group?.color !== "blue") await chrome.tabGroups.update(groupId, { title: "Lair", color: "blue" });
+// PROTOCOL 3: one Lair group per window, for tabs Lair opened. Queued so two calls never both find no group and
+// make two (ensureWindow runs inside change(), tabs.open after it, window.ensure may run alongside).
+let grouping = Promise.resolve();
+// Groups this worker put Lair tabs in: a cleanup at the first connection must not undo a tab Lair just opened.
+const ours = new Set<number>();
+function grouped(work: () => Promise<void>) {
+  const result = grouping.then(work).catch(error => {
+    console.warn("Lair group:", String(error).slice(0, LIMITS.errorTextMaxChars));
+  });
+  grouping = result;
+  return result;
+}
+
+export function groupLairTab(windowId: number, tabId: number, currentGroupId: number) {
+  // A browser without tab groups, or one that refuses (a popup window), still opens the tab: grouping is a mark only.
+  return grouped(async () => {
+    if (!chrome.tabGroups || !chrome.tabs.group) return;
+    const [group] = await chrome.tabGroups.query({ windowId, title: MARK_GROUP.title });
+    const groupId = group && currentGroupId === group.id ? group.id :
+      await chrome.tabs.group(group ? { tabIds: tabId, groupId: group.id } :
+        { tabIds: tabId, createProperties: { windowId } });
+    ours.add(groupId);
+    if (group?.color !== MARK_GROUP.color) await chrome.tabGroups.update(groupId, MARK_GROUP);
+  });
+}
+
+/** A fresh run lets go of Lair groups a session restore brought back (PROTOCOL 3); user tabs are never grouped. */
+export function ungroupOldLairGroups() {
+  return grouped(async () => {
+    if (!chrome.tabGroups || !chrome.tabs.group) return;
+    for (const group of await chrome.tabGroups.query({ title: MARK_GROUP.title })) {
+      if (group.title !== MARK_GROUP.title || ours.has(group.id)) continue;
+      const ids = (await chrome.tabs.query({ groupId: group.id })).flatMap(tab => tab.id === undefined ? [] : [tab.id]);
+      if (ids.length) await chrome.tabs.ungroup(ids as [number, ...number[]]).catch(() => {});
+    }
+  });
 }
 
 export function ensureWindow({ width = DEFAULTS.window.width, height = DEFAULTS.window.height, left, top, focused = false }: { width?: number; height?: number; left?: number; top?: number; focused?: boolean } = {}) {
@@ -37,12 +67,8 @@ export function ensureWindow({ width = DEFAULTS.window.width, height = DEFAULTS.
     const stored = await chrome.storage.session.get([STORE.lairWindowId, initialTab]);
     const windowId = stored[STORE.lairWindowId];
     if (typeof windowId === "number" && await chrome.windows.get(windowId).catch(() => null)) {
+      // Grouped when made: a first tab a person took out of the group stays out (PROTOCOL 3).
       if (focused) await windowMethods[M.windowShow]({ windowId });
-      const tabId = stored[initialTab];
-      if (typeof tabId === "number") {
-        const tab = await chrome.tabs.get(tabId).catch(() => null);
-        if (tab?.windowId === windowId) await groupLairTab(windowId, tabId, tab.groupId);
-      }
       return { windowId };
     }
     creating++;

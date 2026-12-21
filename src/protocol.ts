@@ -53,8 +53,24 @@ export const M = {
   agentPointer: "agent.pointer",
 } as const;
 
+/** Popup → service worker messages (chrome.runtime, never on the Native Messaging wire). */
+export const POPUP = {
+  /** { method, tabId } — the popup's Disconnect: let go of the tab like the debugging bar's Cancel (PROTOCOL 2.4). */
+  stopTab: "popup.stopTab",
+} as const;
+
 /** Limits and timings from PROTOCOL 2–4. Single source; do not copy these numbers elsewhere. */
+export const MARK_GROUP = { title: "Lair", color: "blue" } as const;
+export const MARK_COLOR = "#1a73e8";
+
 export const LIMITS = {
+  markRenewMs: 4_000,
+  markExpireMs: 12_000,
+  markCdpTimeoutMs: 1_000,
+  markIdleMs: 1_200, // 3 in-use mark: glow stays this long after the last AI input
+  markGlowInMs: 300,
+  markGlowOutMs: 600,
+  markRippleMs: 650,
   consoleLines: 100, // 2.4 page.console: lines kept per tab
   windowOpenMatchMs: 1000, // 2.4 conversation of a new tab: how long a Page.windowOpen waits for its tab
   consoleChars: 1000, // 2.4 page.console: characters per line
@@ -79,6 +95,7 @@ export const LIMITS = {
   readElementTextMax: 300, // page.read: text kept per element before compute trims it
   nameMaxChars: 200, // page.read: accessible name length
   errorTextMaxChars: 200, // page-derived text kept in error messages (AGENTS.md security)
+  shotHeaderChars: 4096, // base64 characters read for an image's size (PNG IHDR, JPEG SOF) before deciding to decode
   signalsTextSample: 2_000, // 2.7
   waitTimeoutMs: 10_000, // 2.5 page.wait default
   waitPollMs: 200,
@@ -116,8 +133,8 @@ export const DEFAULTS = {
 
 // "document": documentId in results and expectOrigin/expectDocumentId checks (PROTOCOL 2.5); "activate": tabs.activate and
 // tabs.activated; "ended": screencast.ended; "upload": page.upload; "select": page.select; "fields": type, autocomplete, multiple,
-// draggable and hidden on PageElement (hidden file inputs included); "field": expectField on page.type and page.select. Lair relies on these only when hello lists them (older extensions ignore the fields).
-export const CAPABILITIES = ["tabs", "read", "screenshot", "screencast", "input", "evaluate", "document", "activate", "ended", "upload", "select", "fields", "field"] as const;
+// draggable and hidden on PageElement (hidden file inputs included); "field": expectField on page.type and page.select; "values": page.type sets and reads back date, time, color and range inputs; "readSelector": selector on page.read. Lair relies on these only when hello lists them (older extensions ignore the fields).
+export const CAPABILITIES = ["tabs", "read", "screenshot", "screencast", "input", "evaluate", "document", "activate", "ended", "upload", "select", "fields", "field", "values", "readSelector"] as const;
 
 /** Error codes (PROTOCOL 2.1). Use E.x in code instead of string literals. */
 export const E = {
@@ -136,6 +153,8 @@ export const E = {
   documentChanged: "document_changed",
   fieldChanged: "field_changed",
   shareFailed: "share_failed",
+  lairNotReady: "lair_not_ready",
+  tabHidden: "tab_hidden",
 } as const;
 export type ErrorCode = (typeof E)[keyof typeof E];
 
@@ -302,7 +321,7 @@ export type Share = {
   image?: { mime: string; data: string; width: number; height: number; alt?: string; src?: string };
 };
 /** Why a share did not reach Lair; the popup shows it (STORE.shareFailure). */
-export type ShareFailure = "not_connected" | "unsupported" | "empty" | "old_lair" | "failed";
+export type ShareFailure = "not_connected" | "unsupported" | "empty" | "old_lair" | "not_ready" | "failed";
 
 export const STORE = {
   /** ConnState */

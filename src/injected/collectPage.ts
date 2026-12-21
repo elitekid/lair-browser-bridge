@@ -1,9 +1,17 @@
 type RawPage = import("../compute/pageRead").RawPage;
 
-/** Runs inside the page via Runtime.evaluate (serialised with toString), so it must not reference imports. */
+/**
+ * Runs inside the page via Runtime.evaluate (serialised with toString), so it must not reference imports.
+ * `scope` (page.read selector): only that element and what is inside it, its shadow roots included.
+ */
 export function collectPage({ includeHidden, maxElements, maxElementText }:
-  { includeHidden: boolean; maxElements: number; maxElementText: number }): RawPage {
+  { includeHidden: boolean; maxElements: number; maxElementText: number }, scope?: HTMLElement): RawPage {
   const elements: RawPage["elements"] = [];
+  // A scoped read numbers its refs after every ref this document has handed out, so a ref from an earlier read
+  // (e1 of the whole page) never names an element of the scope: it gives ref_not_found instead of another click.
+  const issued = Symbol.for("lair-bridge-refs");
+  const counter = document as Document & Record<symbol, number | undefined>;
+  const base = scope ? counter[issued] ?? 0 : 0;
   const labelTexts = new WeakMap<Element, string>();
   const roles = "button link checkbox radio tab menuitem menuitemcheckbox menuitemradio option switch combobox textbox searchbox slider spinbutton listbox treeitem".split(" ");
   const selector = "a[href],button,input:not([type=hidden]),select,textarea,summary,[contenteditable]:not([contenteditable=false]),[onclick],[tabindex]:not([tabindex='-1']),[draggable=true i]";
@@ -17,7 +25,7 @@ export function collectPage({ includeHidden, maxElements, maxElementText }:
     if (!includeHidden && !visible && !(el.localName === "input" && (el as HTMLInputElement).type === "file")) return;
 
     const attr = (key: string) => el.getAttribute(key) ?? undefined;
-    const ref = "e" + (elements.length + 1);
+    const ref = "e" + (base + elements.length + 1);
     el.setAttribute("data-lair-ref", ref);
     const field = el as HTMLInputElement;
     const labelled = (attr("aria-labelledby") ?? "").split(/\s+/).filter(Boolean);
@@ -65,15 +73,19 @@ export function collectPage({ includeHidden, maxElements, maxElementText }:
     });
   }
 
-  function visit(root: Document | ShadowRoot) {
+  // Every old ref goes, in scope or not: refs are given afresh on each read.
+  function visit(root: Document | ShadowRoot, hostInside: boolean) {
     root.querySelectorAll<HTMLElement>("*").forEach(el => {
       el.removeAttribute("data-lair-ref");
+      const inside = hostInside || !scope || scope.contains(el);
       const role = el.getAttribute("role") ?? undefined;
-      if (elements.length < maxElements && (el.matches(selector) || roles.includes(role ?? ""))) collect(el, role);
-      if (el.shadowRoot) visit(el.shadowRoot);
+      if (inside && elements.length < maxElements && (el.matches(selector) || roles.includes(role ?? ""))) collect(el, role);
+      if (el.shadowRoot) visit(el.shadowRoot, inside);
     });
   }
-  visit(document);
+  visit(document, false);
+  counter[issued] = Math.max(counter[issued] ?? 0, base + elements.length);
+  const textRoot = scope ?? document.body;
   return { url: location.href, title: document.title, elements,
-    text: (includeHidden ? document.body?.textContent : document.body?.innerText) ?? "" };
+    text: (includeHidden ? textRoot?.textContent : textRoot?.innerText) ?? "" };
 }

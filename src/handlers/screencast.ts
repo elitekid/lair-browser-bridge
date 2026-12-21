@@ -1,8 +1,9 @@
 import type { Emit, Handlers } from "../protocol";
 import { ensureAttached, onEvent, send } from "../cdp";
-import { adjustForFrameBytes, base64Bytes, screenshotPlan } from "../compute/frame";
+import { adjustForFrameBytes, base64Bytes, screenshotPlan, zoomedMeta } from "../compute/frame";
 import { flowOnAck, flowOnFrame, flowOnTick, initialFlow } from "../compute/flow";
-import { stallAction, stallReason } from "../compute/stall";
+import { fallbackShot, stallAction, stallReason } from "../compute/stall";
+import { viewportShot } from "./image";
 import { initialStats, statsOnSent, statsReport } from "../compute/stats";
 import { BridgeError, DEFAULTS, E, LIMITS, M, type FrameSource, type ScreencastMeta } from "../protocol";
 
@@ -23,6 +24,10 @@ function newStream(streamId: string, p: Start) {
     lastScreencastFrameAt: now, lastShotAt: null as number | null,
     /** streamId already returned to Lair: only then may screencast.ended name it (PROTOCOL 2.6). */
     issued: false,
+    /** A frame (screencast or screenshot) went into this stream, so Lair has a picture of the page. */
+    shown: false,
+    /** Browser zoom of the tab (chrome.tabs.getZoom, kept by onZoomChange); frame meta is divided by it. */
+    zoom: 1, zoomChanged: false,
     shotFailures: 0, shotInFlight: false, shotTimedOut: false, stalledReported: false, recoveryGeneration: 0,
     packets: new Map<number, Packet>(), timer: undefined as ReturnType<typeof setInterval> | undefined,
   };
@@ -59,6 +64,7 @@ export function screencast(emit: Emit) {
     if (!streams.size) {
       unsubscribeFrames?.();
       unsubscribeFrames = undefined;
+      chrome.tabs.onZoomChange.removeListener(onZoom);
     }
   }
   function forgetTab(id: number, reason?: EndReason) {
@@ -101,6 +107,7 @@ export function screencast(emit: Emit) {
   }
   function receive(s: Stream, packet: Packet) {
     const frameId = ++s.frameId;
+    s.shown = true;
     s.packets.set(frameId, packet);
     apply(s, flowOnFrame(s.flow, { frameId, bytes: base64Bytes(packet.data) }, Date.now(), s.options));
   }
@@ -119,8 +126,36 @@ export function screencast(emit: Emit) {
     recover(s);
     const { deviceWidth, deviceHeight, offsetTop, pageScaleFactor, scrollOffsetX, scrollOffsetY, timestamp } = p.metadata;
     receive(s, { source: "screencast", data: p.data,
-      meta: { deviceWidth, deviceHeight, offsetTop, pageScaleFactor, scrollOffsetX, scrollOffsetY, timestamp } });
+      meta: zoomedMeta({ deviceWidth, deviceHeight, offsetTop, pageScaleFactor, scrollOffsetX, scrollOffsetY, timestamp }, s.zoom) });
   };
+  const onZoom = ({ tabId, newZoomFactor }: chrome.tabs.OnZoomChangeInfo) => {
+    const s = byTab.get(tabId);
+    if (!s || !(newZoomFactor > 0)) return;
+    const changed = newZoomFactor !== s.zoom;
+    s.zoom = newZoomFactor;
+    s.zoomChanged = true;
+    // Vivaldi can stop sending screencast frames after a zoom change while the page keeps drawing (seen once on
+    // Windows); the page still answers, so the stall fallback reads it as idle. Starting the screencast again is
+    // what picking the tab again in Lair did. Zoom changes are rare, so this costs nothing on the frame path.
+    if (changed && s.issued) {
+      void queue(tabId, async () => {
+        if (byTab.get(tabId) !== s) return;
+        await send(tabId, "Page.stopScreencast");
+        if (byTab.get(tabId) === s) await startCDP(s);
+      }).catch(console.warn);
+    }
+  };
+  /** document.visibilityState, or null when a dialog blocks reading it (a stuck page times out instead). */
+  async function pageVisibility(tabId: number, trackCompletion: (command: Promise<unknown>) => void): Promise<string | null> {
+    try {
+      const { result } = await send(tabId, "Runtime.evaluate", { expression: "document.visibilityState", returnByValue: true },
+        LIMITS.shotTimeoutMs, trackCompletion);
+      return typeof result?.value === "string" ? result.value : null;
+    } catch (error) {
+      if (error instanceof BridgeError && error.code === E.dialogOpen) return null;
+      throw error;
+    }
+  }
   async function tick(s: Stream) {
     const now = Date.now();
     apply(s, flowOnTick(s.flow, now, s.options));
@@ -149,18 +184,26 @@ export function screencast(emit: Emit) {
       let completion: Promise<unknown> | undefined;
       const trackCompletion = (command: Promise<unknown>) => { completion = command; };
       try {
+        const probe = s.shown && !s.stalledReported;
+        const visibility = probe ? await pageVisibility(s.tabId, trackCompletion) : null;
+        if (!stillStalled()) return;
+        if (!fallbackShot({ shown: s.shown, visibility, stalledReported: s.stalledReported })) {
+          s.shotFailures = 0; // the page answered: idle, not stalled
+          return;
+        }
         const { cssVisualViewport: v, cssContentSize: content, visualViewport: device } = await send(s.tabId, "Page.getLayoutMetrics", {}, LIMITS.shotTimeoutMs, trackCompletion);
         if (!stillStalled()) return;
         const viewport = { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight };
-        const { params } = screenshotPlan({ format: "jpeg", fullPage: false, ...s.params, viewport, content,
-          deviceScale: device.clientWidth / v.clientWidth });
-        const { data } = await send(s.tabId, "Page.captureScreenshot", params, LIMITS.shotTimeoutMs, trackCompletion);
+        const deviceScale = device.clientWidth / v.clientWidth;
+        const { params } = screenshotPlan({ format: "jpeg", fullPage: false, ...s.params, viewport, content, deviceScale });
+        const shot = await viewportShot(s.tabId, { params, format: "jpeg", deviceScale, ...s.params }, LIMITS.shotTimeoutMs, trackCompletion);
         if (!stillStalled()) return;
         recover(s);
         const pageScaleFactor = v.scale ?? 1;
-        // The clip is in zoom-adjusted CSS pixels. Undo that adjustment for screencast metadata.
-        receive(s, { source: "screenshot", data, meta: { deviceWidth: v.clientWidth * pageScaleFactor,
-          deviceHeight: v.clientHeight * pageScaleFactor,
+        // The image is the whole view (scroll bars included) scaled to CSS px; meta is in zoom-adjusted CSS px like a
+        // screencast frame's, so Lair maps pointer positions the same way for both.
+        receive(s, { source: "screenshot", data: shot.data, meta: { deviceWidth: shot.cssWidth * pageScaleFactor,
+          deviceHeight: shot.cssHeight * pageScaleFactor,
           pageScaleFactor, offsetTop: 0, scrollOffsetX: v.pageX, scrollOffsetY: v.pageY } });
       } catch (error) {
         if (stillStalled()) {
@@ -194,8 +237,13 @@ export function screencast(emit: Emit) {
       const s = newStream("s" + ++counter, p);
       byTab.set(p.tabId, s);
       streams.set(s.streamId, s);
-      unsubscribeFrames ??= onEvent(onFrame);
+      if (!unsubscribeFrames) {
+        unsubscribeFrames = onEvent(onFrame);
+        chrome.tabs.onZoomChange.addListener(onZoom);
+      }
       try {
+        const zoom = await chrome.tabs.getZoom(p.tabId).catch(() => 1);
+        if (!s.zoomChanged && zoom > 0) s.zoom = zoom; // a change that arrived meanwhile wins
         await startCDP(s);
         checkCurrent();
         s.timer = setInterval(() => { void tick(s).catch(console.warn); }, LIMITS.streamTickMs);

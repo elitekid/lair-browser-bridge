@@ -1,7 +1,6 @@
 # Review notes (test instructions for store reviewers)
 
 Paste the block below into Chrome "Test instructions" and Edge "Notes for certification". English only.
-Before submission the Lair site must offer a Lair download; the Lair repo is private.
 
 Chrome test instructions have a 500-character limit. Short version typed into the Chrome draft:
 
@@ -23,7 +22,7 @@ With the Lair app (optional full test, macOS / Windows / Linux):
 4. Press Cancel on the bar: the tab detaches and Lair is told. Quitting Lair stops all access.
 5. On any web page, select some text, right-click and choose "Send selected text to Lair" (contextMenus permission). Lair receives it and lets you pick the conversation.
 
-No account or login is needed. No content scripts, no host permissions, no remote code; data goes only to the local Lair app (see https://lair.one/browser-bridge/privacy).
+No account or login is needed. No content scripts, no host permissions, no remote code; data goes only to the local Lair app (see https://lair.one/privacy).
 
 ---
 

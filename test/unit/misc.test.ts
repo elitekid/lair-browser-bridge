@@ -1,9 +1,15 @@
 import { describe, it, expect } from "vitest";
-import { backoffMs, checkParams, documentMismatch, toTabInfo } from "../../src/compute/misc";
+import { backoffMs, checkParams, documentMismatch, tabUrl, toTabInfo } from "../../src/compute/misc";
 
 describe("bridge utilities", () => {
   it("doubles reconnect delays up to 30 seconds", () => {
     expect([0, 1, 2, 3, 4, 5, 1000].map(backoffMs)).toEqual([1000, 2000, 4000, 8000, 16000, 30000, 30000]);
+  });
+
+  it("takes a tab's url, else its pending url (Windows first tab), else empty", () => {
+    expect(tabUrl({ url: "https://a.example/", pendingUrl: "https://b.example/" })).toBe("https://a.example/");
+    expect(tabUrl({ url: "", pendingUrl: "http://127.0.0.1:5/" })).toBe("http://127.0.0.1:5/");
+    expect(tabUrl({})).toBe("");
   });
 
   it("maps tabs and falls back to a pending URL or empty strings", () => {

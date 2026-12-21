@@ -1,10 +1,13 @@
 import type { FieldExpect, Handlers } from "../protocol";
 import type { Pointer, PointerTarget } from "./pointer";
+import { markActivity, withoutMark } from "./mark";
 import { documentId as cachedDocument, ensureAttached, send, network, onEvent, untilDialog } from "../cdp";
 import { screenshotPlan } from "../compute/frame";
-import { clickEvents, pressEvents } from "../compute/input";
+import { viewportShot } from "./image";
+import { clickEvents, fieldValue, pressEvents, valueInputTypes } from "../compute/input";
 import { buildPageRead, fieldExpectation } from "../compute/pageRead";
 import { documentMismatch } from "../compute/misc";
+import { stallReason } from "../compute/stall";
 import { buildSignals } from "../compute/signals";
 import { collectPage } from "../injected/collectPage";
 import { collectSignals } from "../injected/collectSignals";
@@ -51,10 +54,10 @@ function release(id: number, objectGroup: string) {
 }
 
 /** Our own injected functions: results are plain JSON already, so CDP returns them by value directly. */
-async function evaluate(id: number, expression: string, awaitPromise = true, timeoutMs?: number) {
+async function evaluate(id: number, expression: string, awaitPromise = true, timeoutMs?: number, userGesture = true) {
   const objectGroup = "lair-eval-" + ++groups;
   const response = await send(id, "Runtime.evaluate",
-    { expression, returnByValue: true, userGesture: true, awaitPromise, objectGroup }, timeoutMs).catch(byValueError);
+    { expression, returnByValue: true, userGesture, awaitPromise, objectGroup }, timeoutMs).catch(byValueError);
   if (response.exceptionDetails || response.result?.objectId) release(id, objectGroup);
   throwException(response);
   return plainValue(response.result);
@@ -115,11 +118,12 @@ function plainValue(result: Record<string, any>) {
   return result.value;
 }
 
-export function invoke<A, R>(id: number, fn: (arg: A) => R, arg: A, timeoutMs?: number): Promise<R> {
-  return evaluate(id, "(" + fn.toString() + ")(" + JSON.stringify(arg) + ")", true, timeoutMs);
+export function invoke<A, R>(id: number, fn: (arg: A) => R, arg: A, timeoutMs?: number, userGesture = true): Promise<R> {
+  return evaluate(id, "(" + fn.toString() + ")(" + JSON.stringify(arg) + ")", true, timeoutMs, userGesture);
 }
 
-type ElementAction = { ref?: string; action: string; clear?: boolean; files?: number; values?: string[];
+/** keep: input types that clear leaves as they are (page.type sets their value whole, so a refused value keeps the old one). */
+type ElementAction = { ref?: string; action: string; clear?: boolean; keep?: string[]; files?: number; values?: string[]; value?: string;
   field?: FieldExpect; fieldMax?: [number, number]; fieldToken?: string };
 
 function elementAction(p: ElementAction, gate?: (el: HTMLElement, p: ElementAction) => unknown) {
@@ -189,10 +193,35 @@ function elementAction(p: ElementAction, gate?: (el: HTMLElement, p: ElementActi
       return { selected: Array.from(select.selectedOptions, option => option.value) } as never;
     }
   }
+  // A person cannot type into a disabled or read-only field, and a value set would go around that.
+  const locked = !!field && (field.matches(":disabled") || field.readOnly);
+  if (p.action === "value") {
+    // page.type on a date, time, color or range input (fieldValue). A detached input of the same type, min, max and
+    // step gives the value the browser keeps (its own normal form: "…T08:15:00" keeps as "…T08:15"); a value it would
+    // empty, round or clamp is refused before the field is touched. Set like clear does, then read it back.
+    if (!field || field.localName !== "input") return false as never;
+    if (locked) return { locked: true } as never;
+    const probe = document.createElement("input");
+    probe.type = field.type;
+    for (const name of ["min", "max", "step"]) {
+      const value = field.getAttribute(name);
+      if (value !== null) probe.setAttribute(name, value);
+    }
+    probe.value = p.value!;
+    const want = probe.value;
+    const type = probe.type;
+    const keeps = type === "range" ? want !== "" && Number(want) === Number(p.value) : type === "color" ? want === p.value : want !== "";
+    if (!keeps) return { value: field.value, want } as never;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(el, want);
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return { value: field.value, want, set: true } as never;
+  }
   if (p.action === "center" || p.action === "selectable") el.scrollIntoView({ block: "center", inline: "center" });
   if (p.action === "type") {
+    if (locked) return false as never;
     el.focus();
-    if (p.clear && field) {
+    if (p.clear && field && !p.keep?.includes(String(field.type).toLowerCase())) {
       field.select();
       // The prototype setter skips a value tracker on the element itself (React), so the input event reads as a change.
       Object.getOwnPropertyDescriptor((field.localName === "input" ? HTMLInputElement : HTMLTextAreaElement).prototype, "value")!.set!.call(el, "");
@@ -212,6 +241,8 @@ function elementAction(p: ElementAction, gate?: (el: HTMLElement, p: ElementActi
   return {
     x: rect.x + rect.width / 2, y: rect.y + rect.height / 2,
     box: { x: rect.x, y: rect.y, w: rect.width, h: rect.height },
+    // page.type picks Input.insertText or a value set (fieldValue) by the input type, read from the property like Chrome does.
+    ...(p.action === "type" && field?.localName === "input" && typeof field.type === "string" && { inputType: field.type.toLowerCase() }),
   };
 }
 
@@ -274,6 +305,24 @@ function fieldCheck(result: unknown) {
     const data = Object.fromEntries(Object.entries((result as { changed: Record<string, unknown> }).changed)
       .map(([key, value]) => [key, typeof value === "string" ? value.slice(0, LIMITS.errorTextMaxChars) : value]));
     throw new BridgeError(E.fieldChanged, "Field changed before the action", data);
+  }
+}
+
+/**
+ * PROTOCOL 2.5 hidden tab input: Chrome holds CDP mouse and key input to a tab it does not draw (a background tab, a
+ * minimised window) for about 5 s and then drops it while the command succeeds, so such a command is refused first.
+ */
+async function checkShown(tabId: number) {
+  // Not evaluate(): that one runs as a user gesture, which would hand the page a user activation for nothing.
+  const { result } = await send<{ result?: { value?: unknown } }>(tabId, "Runtime.evaluate", { expression: "document.visibilityState", returnByValue: true });
+  const visibility = result?.value;
+  if (visibility !== "visible") {
+    // reason, as for screencast.stalled: what Lair can do about it (tabs.activate, window.show, or nothing it knows).
+    const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+    const win = tab && await chrome.windows.get(tab.windowId).catch(() => undefined);
+    throw new BridgeError(E.tabHidden, "Tab is not shown, so input would be lost", {
+      visibility: String(visibility).slice(0, LIMITS.errorTextMaxChars), reason: stallReason(win?.state, tab?.active),
+    });
   }
 }
 
@@ -397,14 +446,24 @@ export function pageMethods(pointer: Pointer): Handlers["methods"] {
     [M.pageForward]: p => history(p.tabId, 1),
     [M.pageReload]: async p => { await send(p.tabId, "Page.reload"); return {}; },
     [M.pageSignals]: p => signals(p.tabId),
-    [M.pageRead]: async ({ tabId, includeHidden = false, maxChars = LIMITS.readMaxChars }) => {
+    [M.pageRead]: async ({ tabId, includeHidden = false, maxChars = LIMITS.readMaxChars, selector }) => {
       const options = { includeHidden, maxElements: LIMITS.readMaxElements, maxElementText: LIMITS.readElementTextMax };
       const documentId = await knownDocument(tabId);
-      const { raw, dom } = await evaluate(tabId, `(() => {
-        const raw = (${collectPage.toString()})(${JSON.stringify(options)});
-        const dom = (${collectSignals.toString()})(${LIMITS.signalsTextSample}, ${includeHidden ? "undefined" : "raw.text"});
+      // PROTOCOL 2.5 selector: a bad selector or no match comes back as a mark, before any ref changes.
+      const { raw, dom, scope } = await evaluate(tabId, `(() => {
+        const selector = ${JSON.stringify(selector ?? null)};
+        let scope;
+        if (selector !== null) {
+          try { scope = document.querySelector(selector); } catch { return { scope: "bad" }; }
+          if (!scope) return { scope: "missing" };
+        }
+        const raw = (${collectPage.toString()})(${JSON.stringify(options)}, scope);
+        const dom = (${collectSignals.toString()})(${LIMITS.signalsTextSample}, ${includeHidden ? "undefined" : "selector === null ? raw.text : undefined"});
         return { raw, dom };
       })()`);
+      const cut = String(selector).slice(0, LIMITS.errorTextMaxChars);
+      if (scope === "bad") throw new BridgeError(E.badParams, "Invalid selector", { selector: cut });
+      if (scope === "missing") throw new BridgeError(E.refNotFound, "No element matches the selector", { selector: cut });
       const facts = buildSignals(dom, network(tabId));
       return { ...buildPageRead(raw, { includeHidden, maxChars }, facts, facts.status), documentId };
     },
@@ -412,13 +471,19 @@ export function pageMethods(pointer: Pointer): Handlers["methods"] {
       maxWidth = DEFAULTS.screenshot.maxWidth }) => {
       const { cssVisualViewport, cssContentSize, visualViewport } = await send(tabId, "Page.getLayoutMetrics");
       const { pageX: x, pageY: y, clientWidth: viewportWidth, clientHeight: viewportHeight } = cssVisualViewport;
+      const deviceScale = visualViewport.clientWidth / viewportWidth;
       const { params, width, height } = screenshotPlan({ format, quality, fullPage, maxWidth,
-        viewport: { x, y, width: viewportWidth, height: viewportHeight }, content: cssContentSize,
-        deviceScale: visualViewport.clientWidth / viewportWidth });
+        viewport: { x, y, width: viewportWidth, height: viewportHeight }, content: cssContentSize, deviceScale });
       const documentId = await knownDocument(tabId);
       await pointer.hideForShot(tabId);
-      const { data } = await send(tabId, "Page.captureScreenshot", params);
-      return { data, format, width, height, documentId };
+      return withoutMark(tabId, async () => {
+        if (!fullPage) {
+          const shot = await viewportShot(tabId, { params, format, quality, deviceScale, maxWidth });
+          return { data: shot.data, format, width: shot.width, height: shot.height, documentId };
+        }
+        const { data } = await send(tabId, "Page.captureScreenshot", params);
+        return { data, format, width, height, documentId };
+      });
     },
     [M.pageEvaluate]: async p => {
       await checkDocument(p);
@@ -426,34 +491,47 @@ export function pageMethods(pointer: Pointer): Handlers["methods"] {
     },
     [M.pageClick]: async p => {
       await checkDocument(p);
+      await checkShown(p.tabId);
       const target = await position(p);
       await pointer.before(p.tabId, "click", target, p.ref, true);
       await checkDocument(p);
       const { x, y } = target;
       for (const event of clickEvents(x, y, p.button ?? "left", p.clickCount ?? 1)) await send(p.tabId, "Input.dispatchMouseEvent", event);
+      markActivity(p.tabId, { x, y });
       return {};
     },
     [M.pageHover]: async p => {
       await checkDocument(p);
+      await checkShown(p.tabId);
       const target = await position(p);
       await pointer.before(p.tabId, "move", target, p.ref, true);
       await checkDocument(p);
       await send(p.tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: target.x, y: target.y, button: "none", buttons: 0 });
+      markActivity(p.tabId);
       return {};
     },
     [M.pageScroll]: async p => {
       await checkDocument(p);
+      if (p.dx || p.dy) await checkShown(p.tabId);
       const target: PointerTarget = p.ref !== undefined ? await position(p) : await evaluate(p.tabId, "({x:innerWidth/2,y:innerHeight/2})");
       await pointer.before(p.tabId, "scroll", target, p.ref);
       await checkDocument(p);
       const point = { x: target.x, y: target.y };
-      if (p.dx || p.dy) await send(p.tabId, "Input.dispatchMouseEvent", { type: "mouseWheel", ...point, deltaX: p.dx ?? 0, deltaY: p.dy ?? 0 });
+      if (p.dx || p.dy) {
+        await send(p.tabId, "Input.dispatchMouseEvent", { type: "mouseWheel", ...point, deltaX: p.dx ?? 0, deltaY: p.dy ?? 0 });
+        markActivity(p.tabId);
+      }
       return {};
     },
     [M.pageType]: async p => {
       await checkDocument(p);
+      await checkShown(p.tabId);
       const field = fieldParams(p);
-      const target = await invokeElement<PointerTarget | null>(p.tabId, { ref: p.ref, action: "type", clear: p.clear, ...field });
+      // A value field is set whole further down, so clear leaves it: a value it refuses keeps the one it had. Clearing
+      // with no text still empties it, as before.
+      const keep = p.clear && p.text.trim() !== "" ? valueInputTypes : undefined;
+      const target = await invokeElement<(PointerTarget & { inputType?: string }) | false | null>(p.tabId, { ref: p.ref, action: "type", clear: p.clear, keep, ...field });
+      if (target === false) throw new BridgeError(E.badParams, "Element is disabled or read-only");
       if (p.ref !== undefined && !target) throw new BridgeError(E.refNotFound, p.ref.slice(0, LIMITS.errorTextMaxChars));
       if (field.field && !target) throw noField(false);
       fieldCheck(target);
@@ -467,7 +545,28 @@ export function pageMethods(pointer: Pointer): Handlers["methods"] {
         if (still === null) throw noField(true);
         fieldCheck(still);
       }
-      await send(p.tabId, "Input.insertText", { text: p.text });
+      const value = target?.inputType === undefined ? null : fieldValue(target.inputType, p.text);
+      if (value === null) {
+        await send(p.tabId, "Input.insertText", { text: p.text });
+        markActivity(p.tabId);
+        return {};
+      }
+      // Typing nothing sets nothing, as Input.insertText with "" did ("clear" has already emptied the field).
+      if (value === "") return {};
+      // Date, time, color and range inputs drop typed text (Input.insertText leaves them empty): set the value and
+      // report a value the field would not keep (the browser would empty, round or clamp it: nothing is set) or did
+      // not keep (the page changed it back).
+      const set = await invokeElement<{ value: string; want?: string; set?: true; locked?: true } | false | null>(p.tabId, { ref: p.ref, action: "value", value });
+      const lost = () => p.ref !== undefined ? new BridgeError(E.refNotFound, p.ref.slice(0, LIMITS.errorTextMaxChars)) :
+        field.field ? noField(true) : new BridgeError(E.badParams, "No focused field");
+      if (!set) throw lost();
+      if (set.locked) throw new BridgeError(E.badParams, "Element is disabled or read-only");
+      if (!set.set || set.value !== set.want) {
+        throw new BridgeError(E.badParams, set.set ? "The field did not keep the value" : "The field would not keep the value", {
+          type: target!.inputType, expected: value.slice(0, LIMITS.errorTextMaxChars), value: set.value.slice(0, LIMITS.errorTextMaxChars),
+        });
+      }
+      markActivity(p.tabId);
       return {};
     },
     [M.pageUpload]: async p => {
@@ -489,16 +588,19 @@ export function pageMethods(pointer: Pointer): Handlers["methods"] {
       if (result === null) throw new BridgeError(E.refNotFound, p.ref.slice(0, LIMITS.errorTextMaxChars));
       fieldCheck(result);
       if (result === false) throw notSelect();
+      markActivity(p.tabId);
       return { selected: result.selected };
     },
     [M.pagePress]: async p => {
       await checkDocument(p);
+      await checkShown(p.tabId);
       const { os } = await chrome.runtime.getPlatformInfo();
       const target = await invoke(p.tabId, elementAction, { action: "locate" });
       if (target) await pointer.before(p.tabId, "press", target);
       await keyboardFocus(p.tabId, target);
       await checkDocument(p);
       for (const event of pressEvents(p.key, p.modifiers, os === "mac")) await send(p.tabId, "Input.dispatchKeyEvent", event);
+      markActivity(p.tabId);
       return {};
     },
     [M.pageWait]: async p => {

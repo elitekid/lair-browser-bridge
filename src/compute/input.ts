@@ -206,3 +206,67 @@ function keyFields({ key, code, keyCode, location }: KeyDef): Omit<CdpKeyEvent, 
     ...(location !== undefined && { location }),
   };
 }
+
+const pad = (n: number, width = 2) => String(n).padStart(width, "0");
+
+function timeValue(text: string): string | null {
+  const m = /^(?:(오전|오후)\s*)?(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?\s*(?:([ap])\.?\s?m\.?|(오전|오후))?$/i.exec(text);
+  if (!m) return null;
+  if (m[1] && m[7]) return null;
+  let hour = Number(m[2]);
+  const minute = Number(m[3]), second = m[4] === undefined ? undefined : Number(m[4]);
+  const korean = m[1] ?? m[7];
+  const half = m[6] ? m[6].toLowerCase() : korean ? (korean === "오후" ? "p" : "a") : undefined;
+  if (half) {
+    if (hour < 1 || hour > 12) return null;
+    hour = hour % 12 + (half === "p" ? 12 : 0);
+  }
+  if (hour > 23 || minute > 59 || (second !== undefined && second > 59)) return null;
+  let out = pad(hour) + ":" + pad(minute);
+  if (second !== undefined) out += ":" + pad(second);
+  if (m[5] !== undefined) out += "." + m[5].padEnd(3, "0");
+  return out;
+}
+
+function dateValue(text: string): string | null {
+  const m = /^(\d{4})[-/.]\s?(\d{1,2})[-/.]\s?(\d{1,2})\.?$/.exec(text);
+  return m ? m[1] + "-" + pad(Number(m[2])) + "-" + pad(Number(m[3])) : null;
+}
+
+/** Input types fieldValue sets as a value (not null). page.type does not clear them first: the value set replaces the old one. */
+export const valueInputTypes = ["time", "date", "datetime-local", "month", "week", "color", "range"];
+
+/**
+ * page.type on an input whose value is not typed letter by letter (PROTOCOL 2.5): the value to set for `type`, or
+ * null when `type` takes typed text (Input.insertText). Common spellings become the HTML value form
+ * ("2:30 PM" → "14:30", "2026/1/5" → "2026-01-05", "#ABC" → "#aabbcc"); anything else is passed on trimmed, and the
+ * browser's own value rules decide (an invalid value becomes "", which the caller reads back as a failure).
+ */
+export function fieldValue(type: string, text: string): string | null {
+  const t = text.trim();
+  switch (type) {
+    case "time": return timeValue(t) ?? t;
+    case "date": return dateValue(t) ?? t;
+    case "datetime-local": {
+      const m = /^(\S+?)(?:T|\s+)(.+)$/.exec(t);
+      const date = m && dateValue(m[1]), time = m && timeValue(m[2].trim());
+      return date && time ? date + "T" + time : t;
+    }
+    case "month": {
+      const m = /^(\d{4})[-/.]\s?(\d{1,2})\.?$/.exec(t);
+      return m ? m[1] + "-" + pad(Number(m[2])) : t;
+    }
+    case "week": {
+      const m = /^(\d{4})-?\s?w(\d{1,2})$/i.exec(t);
+      return m ? m[1] + "-W" + pad(Number(m[2])) : t;
+    }
+    case "color": {
+      const m = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(t);
+      if (!m) return t;
+      const hex = m[1].toLowerCase();
+      return "#" + (hex.length === 3 ? hex.replace(/./g, c => c + c) : hex);
+    }
+    case "range": return t;
+    default: return null;
+  }
+}

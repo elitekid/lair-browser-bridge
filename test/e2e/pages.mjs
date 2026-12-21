@@ -31,6 +31,9 @@ function html(title, body) {
 }
 
 const pages = new Map([
+  ["/mark", html("Marker", `
+    <style>body{margin:0}main{height:100vh;background:#60c060;display:grid;place-items:center}</style>
+    <main><button>Target</button></main>`)],
   ["/anim", html("Lair Anim", `
     <style>html,body{margin:0;overflow:hidden}canvas{display:block;width:100vw;height:100vh}</style>
     <canvas id="animation"></canvas>
@@ -121,6 +124,24 @@ const pages = new Map([
         file.addEventListener(type, () => window.__fileEvents.push(type + ':' + Array.from(file.files, f => f.name + '/' + f.size).join(',')));
       }
     </script>`)],
+  ["/values", html("Lair Values", `
+    <input id="time" type="time" aria-label="Time">
+    <input id="date" type="date" aria-label="Date">
+    <input id="local" type="datetime-local" aria-label="Local">
+    <input id="color" type="color" aria-label="Color">
+    <input id="range" type="range" min="0" max="10" aria-label="Range">
+    <input id="stubborn" type="time" aria-label="Stubborn">
+    <input id="locked" type="time" aria-label="Locked" value="03:00" readonly>
+    <fieldset disabled><input id="off" aria-label="Off" value="keep"></fieldset>
+    <input id="text" aria-label="Text">
+    <script>
+      window.__valueEvents = [];
+      for (const el of document.querySelectorAll('input')) {
+        for (const type of ['input', 'change']) el.addEventListener(type, (event) => window.__valueEvents.push(el.id + ':' + type + ':' + event.bubbles));
+      }
+      // A page that puts its own value back on change: page.type must report the value it did not keep.
+      document.querySelector('#stubborn').addEventListener('change', (event) => { event.target.value = '01:00'; });
+    </script>`)],
   ["/expect", html("Lair Expect", `
     <input id="user" aria-label="User" autocomplete="username">
     <input id="swap" aria-label="Swap" type="email" autocomplete="email">
@@ -163,6 +184,40 @@ const pages = new Map([
         range.selectNodeContents(document.querySelector('#pick'));
         getSelection().removeAllRanges();
         getSelection().addRange(range);
+      };
+    </script>`)],
+  // A page-filling colour with a blue corner box: a frame painted while a screenshot shrinks the page (clip.scale < 1)
+  // shows the corner in another colour. The ticker keeps screencast frames coming.
+  ["/solid", html("Lair Solid", `
+    <style>html,body{margin:0;height:100%;background:rgb(200,0,0);overflow:hidden}
+      #corner{position:fixed;right:0;bottom:0;width:60px;height:60px;background:rgb(0,0,220)}
+      #tick{position:fixed;left:8px;top:8px;width:20px;height:20px;background:rgb(0,200,0)}</style>
+    <div id="corner"></div><div id="tick"></div>
+    <script>
+      let n = 0;
+      if (!location.search.includes('still')) (function step() {
+        document.querySelector('#tick').style.opacity = String(0.4 + (n++ % 30) / 50);
+        requestAnimationFrame(step);
+      })();
+      // What the page itself sees while a screenshot runs: a viewport emulation shows up as a resize or a scale change.
+      window.__seen = [];
+      const look = () => [innerWidth, innerHeight, devicePixelRatio, visualViewport.scale, visualViewport.width].join('/');
+      let last = look();
+      addEventListener('resize', () => window.__seen.push('resize ' + look()));
+      (function watch() { const now = look(); if (now !== last) { window.__seen.push(now); last = now; } requestAnimationFrame(watch); })();
+      window.__corners = async (list) => {
+        const out = [];
+        for (const data of list) {
+          const image = new Image();
+          image.src = 'data:image/jpeg;base64,' + data;
+          await image.decode();
+          const canvas = new OffscreenCanvas(image.naturalWidth, image.naturalHeight);
+          const context = canvas.getContext('2d');
+          context.drawImage(image, 0, 0);
+          const [r, g, b] = context.getImageData(image.naturalWidth - 6, image.naturalHeight - 6, 1, 1).data;
+          out.push(b > 150 && r < 80 ? 'corner' : r + ',' + g + ',' + b);
+        }
+        return out;
       };
     </script>`)],
   ["/missing", html("Missing", "<p>Page not found.</p>")],

@@ -21,7 +21,7 @@ const specs: Record<string, Record<string, string>> = {
   [M.windowEnsure]: { left: "number?", top: "number?", focused: "boolean?", width: "number?", height: "number?" }, [M.windowShow]: { windowId: "number" },
   [M.pageNavigate]: { ...tab, url: "string", waitUntil: "string?" },
   [M.pageBack]: tab, [M.pageForward]: tab, [M.pageReload]: tab, [M.pageSignals]: tab,
-  [M.pageRead]: { ...tab, includeHidden: "boolean?", maxChars: "number?" },
+  [M.pageRead]: { ...tab, includeHidden: "boolean?", maxChars: "number?", selector: "string?" },
   [M.pageScreenshot]: { ...tab, format: "string?", quality: "number?", fullPage: "boolean?", maxWidth: "number?" },
   [M.pageClick]: { ...point, button: "string?", clickCount: "number?" }, [M.pageHover]: point,
   [M.pageScroll]: { ...tab, ...expect, ref: "string?", dx: "number?", dy: "number?" },

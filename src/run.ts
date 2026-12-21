@@ -19,12 +19,15 @@ async function liveTabs(): Promise<RunTab[]> {
     [{ tabId: target.tabId, targetId: target.id }] : []);
 }
 
+export let freshRun = false;
+
 async function restore() {
   const session = await chrome.storage.session.get(STORE.sessionId);
   if (typeof session[STORE.sessionId] === "string" && session[STORE.sessionId]) return; // a service worker restart
   const [stored, live] = await Promise.all([chrome.storage.local.get(LOCAL_STORE.run), liveTabs()]);
   const run = restoreRun(stored[LOCAL_STORE.run], live);
   if (!run) {
+    freshRun = true;
     await chrome.storage.local.remove(LOCAL_STORE.run);
     return; // a new browser run: native.ts makes a new sessionId
   }
