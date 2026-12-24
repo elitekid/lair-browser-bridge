@@ -122,6 +122,7 @@ export const LIMITS = {
   pointerCdpTimeoutMs: 1_000, // best-effort Overlay calls must not hold up the action
   layoutWaitMs: 3_000, // first attach waits this long at most for a tab still 0 px wide (Vivaldi lays new tabs out late)
   layoutPollMs: 100,
+  attachSetupMs: 25_000, // 2.4 attach: a page that answers nothing for this long is blocked (attach_failed page_blocked); under requestTimeoutMs, so Lair still hears it
 } as const;
 
 /** Defaults for params (PROTOCOL 2.5, 2.6, 2.8). */

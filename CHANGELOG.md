@@ -5,6 +5,18 @@ When a version ships, rename the `Unreleased` section to that version and use it
 
 ## 미출시 / Unreleased
 
+## 0.1.1
+
+### 한국어
+
+- Lair가 쓰고 있는 페이지가 새 창을 열고 그 창이 열리자마자 알림창(alert·confirm·prompt)을 띄우면, 알림이 Lair에 전달되지 않고 원래 페이지까지 멈추던 문제를 고쳤습니다. 이제 Lair에서 바로 답할 수 있습니다.
+- 빈 새 창을 열면서 곧바로 띄운 알림창은 때에 따라 브라우저 창에서만 답할 수 있습니다. 이때는 Lair가 페이지가 막혀 있다는 것을 알 수 있습니다.
+
+### English
+
+- Fixed dialogs (alert, confirm, prompt) that a new window shows as soon as it opens from a page Lair is using. They did not reach Lair, and the original page froze too. You can now answer them in Lair.
+- A dialog shown at the same moment a blank new window is opened can sometimes be answered only in the browser window. Lair can now tell that the page is blocked.
+
 ## 0.1.0
 
 첫 출시 / First release.

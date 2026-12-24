@@ -497,6 +497,7 @@ async function runChecks(context, check) {
     await check("27 page.read fields / page.select", () => fieldsSelectCheck(context, tab().tabId));
     await check("28 expectField", () => expectFieldCheck(context, tab().tabId));
     await check("29 conversation / opener / dialog / console / downloads", () => conversationCheck(context));
+    await check("29b dialog in a new tab's first script", () => earlyDialogCheck(context));
     await check("30 share", () => shareCheck(context));
     await check("30b toolbar badge", () => badgeCheck(context));
     await check("30c tab and page marks", () => markCheck(context));
@@ -661,6 +662,142 @@ async function conversationCheck(context) {
     assert.deepEqual(Object.keys(download).sort(), ["guid", "name", "state"]);
     assert.equal((await listed(tabId, { downloadsFor: "other" })).downloads?.length ?? 0, 0);
     return `물려받기 ${inherited.conversation}(_blank ${blankMs}ms), 넘긴 탭 transferred, alert·prompt·클릭 confirm(click ${clicked.error?.code ?? "ok"} ${confirmClickMs}ms, 닫은 뒤 찍기·키), 숨은 탭 tab_hidden ${hiddenMs}ms, console ${lines.length}줄, 내려받기 ${download.state}`;
+  } finally {
+    peer.off("page.dialogOpening", onDialog);
+    for (const id of opened) await request("tabs.close", { tabId: id }).catch(() => {});
+  }
+}
+
+// PROTOCOL 2.4 dialogs of a new tab: a page a Lair tab opens may show a dialog in its first script, before Lair could attach.
+async function earlyDialogCheck(context) {
+  const { peer, origin, signal } = context;
+  const request = (method, params, timeoutMs) => peer.request(method, params, timeoutMs, signal);
+  const tabs = async () => (await request("tabs.list")).tabs;
+  const otherSite = origin.replace("127.0.0.1", "localhost");
+  const opened = [];
+  const dialogs = [];
+  const onDialog = (params) => dialogs.push(params);
+  peer.on("page.dialogOpening", onDialog);
+  const run = (tabId, expression) => request("page.evaluate", { tabId, expression }, 3000);
+  const userTab = async (path, background = true) => {
+    const known = new Set((await tabs()).map((t) => t.tabId));
+    const { cdp, close } = await browserCdp(context);
+    try { await cdp.call("Target.createTarget", { url: origin + path, background }); } finally { close(); }
+    const tab = await poll(async () => (await tabs()).find((t) => !known.has(t.tabId) && t.url.includes(path)), 5000, signal, "사용자 탭이 목록에 없음");
+    opened.push(tab.tabId);
+    return tab.tabId;
+  };
+  // Runs in the page without the extension, as the page or its user would.
+  const byHand = async (page, expression, userGesture = true) => {
+    const { cdp, close } = await browserCdp(context);
+    try {
+      const target = (await cdp.call("Target.getTargets")).targetInfos.find((info) => info.url.includes(page));
+      const { sessionId } = await cdp.call("Target.attachToTarget", { targetId: target.targetId, flatten: true });
+      return (await cdp.call("Runtime.evaluate", { expression, userGesture }, sessionId)).result.value;
+    } finally { close(); }
+  };
+  try {
+    const { tab } = await request("tabs.open", { url: origin + "/form?lair-parent", conversation: "conv-early" });
+    opened.push(tab.tabId);
+    const handed = await userTab("/form?handed-parent");
+    await request("tab.attach", { tabId: handed, conversation: "conv-early" });
+    const open = (url, features = "") => `window.open(${JSON.stringify(url)}, "_blank", ${JSON.stringify(features)}); 1`;
+    const cases = [
+      ["alert", tab.tabId, open("/early-alert")],
+      ["다른 사이트", tab.tabId, open(otherSite + "/early-alert")],
+      ["noopener", tab.tabId, open("/early-alert", "noopener")],
+      ["작은 창", tab.tabId, open("/early-alert", "width=400,height=300")],
+      ["_blank 링크", tab.tabId, `const a = Object.assign(document.createElement("a"), { href: "/early-alert", target: "_blank" }); document.body.append(a); a.click(); a.remove(); 1`],
+      ["confirm", tab.tabId, open("/early-confirm")],
+      ["넘긴 탭", handed, open("/early-alert")],
+    ];
+    for (const [name, parent, expression] of cases) {
+      dialogs.length = 0;
+      await run(parent, expression);
+      const dialog = await poll(() => dialogs[0], 10_000, signal, `${name}: 새 창의 page.dialogOpening 미수신`);
+      opened.push(dialog.tabId);
+      const child = await poll(async () => {
+        const t = (await tabs()).find((t) => t.tabId === dialog.tabId);
+        return t?.attached && t.conversation === "conv-early" && t.lairOwned === (parent === tab.tabId) ? t : null;
+      }, 10_000, signal, `${name}: 새 창이 붙은 채 대화·lairOwned 를 물려받지 않음`);
+      assert.equal(child.openerTabId, parent, `${name}: openerTabId`);
+      assert.equal(child.dialog?.message, dialog.message, `${name}: tabs.list 에 대화상자가 없음`);
+      await assert.rejects(request("page.read", { tabId: child.tabId }), { code: "dialog_open" });
+      await request("page.dialog", { tabId: child.tabId, accept: name !== "confirm" });
+      assert.equal((await run(child.tabId, "window.__answer")).value, name === "confirm" ? "no" : "closed", `${name}: 답이 페이지에 안 감`);
+      assert.equal((await run(parent, "1 + 1")).value, 2, `${name}: 원래 탭이 멈춤`);
+      assert.ok((await request("page.read", { tabId: child.tabId })).documentId, `${name}: 답한 뒤 page.read 의 documentId`);
+      await request("tabs.close", { tabId: child.tabId });
+    }
+
+    // A user's own tab opened in the same moment as a Lair tab's child stays the user's: not attached, no conversation.
+    const plain = await userTab("/form?plain-parent");
+    const known = new Set((await tabs()).map((t) => t.tabId));
+    await Promise.all([run(tab.tabId, open("/form?lair-child")), byHand("plain-parent", open("/form?user-child"))]);
+    const children = await poll(async () => {
+      const now = (await tabs()).filter((t) => !known.has(t.tabId));
+      return now.length === 2 && now.every((t) => t.status === "complete") ? now : null;
+    }, 5000, signal, "함께 연 두 탭이 목록에 없음");
+    opened.push(...children.map((t) => t.tabId));
+    await sleep(1300); // past the match window, after which the parent is settled
+    const settled = await tabs();
+    const of = (text) => settled.find((t) => t.url.includes(text));
+    assert.ok(of("lair-child").lairOwned && of("lair-child").attached, "Lair 탭의 자식이 안 붙음");
+    const { attached, lairOwned, conversation } = of("user-child");
+    assert.deepEqual({ attached, lairOwned, conversation }, { attached: false, lairOwned: false, conversation: undefined }, "사용자 탭의 자식을 붙인 채 둠");
+
+    // A window the browser blocked (no user gesture here) leaves a Page.windowOpen no tab belongs to. The user's next tab is
+    // then matched by time alone: it must not be attached, nor its dialog told to Lair.
+    dialogs.length = 0;
+    const blockPopup = async () => assert.equal(await byHand("lair-parent", `window.open("/form?never") === null`, false), true, "새 창이 막히지 않음");
+    await blockPopup();
+    const own = await userTab("/form?own");
+    await sleep(1500);
+    assert.equal((await tabs()).find((t) => t.tabId === own).attached, false, "시간으로만 맞은 사용자 탭을 붙인 채 둠");
+    // The second one's server is slow, so its address is not told within the match window.
+    for (const [path, features, wait] of [["/secret-alert", "", 1500], ["/late-secret", "noopener", 2500]]) {
+      await blockPopup();
+      await byHand("plain-parent", open(path, features));
+      await sleep(wait);
+      const secret = (await tabs()).find((t) => t.url.includes(path));
+      opened.push(secret.tabId);
+      assert.deepEqual([secret.attached, secret.dialog, dialogs], [false, undefined, []], `${path}: 사용자 탭의 대화상자를 알림`);
+      await request("tabs.close", { tabId: secret.tabId });
+    }
+    // Lair takes the user's tab while the extension is still letting go of it: Lair's attach stays.
+    await blockPopup();
+    await byHand("plain-parent", open("/busy", "noopener"));
+    await sleep(1500);
+    const busy = (await tabs()).find((t) => t.url.includes("/busy") || t.pendingUrl?.includes("/busy"));
+    opened.push(busy.tabId);
+    await request("tab.attach", { tabId: busy.tabId, conversation: "conv-busy" }, 10_000);
+    await sleep(500);
+    const taken = (await tabs()).find((t) => t.tabId === busy.tabId);
+    assert.deepEqual([taken.attached, taken.conversation], [true, "conv-busy"], "Lair 가 붙인 탭을 뗌");
+    assert.equal((await run(busy.tabId, "3 + 3")).value, 6);
+    await request("tabs.close", { tabId: busy.tabId });
+
+    // With Lair gone nothing new is attached, however many tabs the page opens.
+    peer.sendEvt("bridge.status", { app: "not_running" });
+    try {
+      await byHand("lair-parent", open("/form?away"));
+      await sleep(1500);
+    } finally { peer.sendEvt("bridge.status", { app: "connected" }); }
+    const away = await poll(async () => (await tabs()).find((t) => t.url.includes("away")), 5000, signal, "끊긴 동안 연 탭이 목록에 없음");
+    opened.push(away.tabId);
+    assert.equal(away.attached, false, "Lair 가 없는데 새 탭을 붙임");
+
+    // A dialog that opened with no debugger there cannot be answered from Lair: the tab is listed and attaching ends
+    // with page_blocked instead of hanging.
+    // In front, since alert() does not hold a background tab.
+    const stuck = await userTab("/early-alert?user", false);
+    const blocked = await rawRequest(context, "tab.attach", { tabId: stuck }, 29_000);
+    assert.equal(blocked.error?.code, "attach_failed", JSON.stringify(blocked.error));
+    assert.equal(blocked.error.data?.reason, "page_blocked", JSON.stringify(blocked.error));
+    assert.equal((await tabs()).find((t) => t.tabId === stuck)?.attached, false);
+    await request("tabs.close", { tabId: stuck });
+    assert.equal((await run(tab.tabId, "2 + 2")).value, 4, "다른 탭이 멈춤");
+    return `${cases.map(([name]) => name).join("·")} 전달과 답, 남의 새 탭은 안 붙음, 붙기 전에 뜬 대화상자는 page_blocked`;
   } finally {
     peer.off("page.dialogOpening", onDialog);
     for (const id of opened) await request("tabs.close", { tabId: id }).catch(() => {});
@@ -1614,7 +1751,7 @@ async function activateCheck(context, tabId) {
 // PROTOCOL 2.5 documentId and the "check the document right before acting" guard.
 // peer.request only keeps error.code, so the guard calls go through a raw request that keeps error.data.
 let rawSequence = 0;
-function rawRequest(context, method, params) {
+function rawRequest(context, method, params, timeoutMs = 5000) {
   const { peer, signal } = context;
   return new Promise((resolve, reject) => {
     const id = `e2e-raw-${++rawSequence}`;
@@ -1626,7 +1763,7 @@ function rawRequest(context, method, params) {
       else resolve(response);
     };
     const abort = () => finish(undefined, signal.reason);
-    const timer = setTimeout(() => finish(undefined, new Error(`${method} timed out`)), 5000);
+    const timer = setTimeout(() => finish(undefined, new Error(`${method} timed out`)), timeoutMs);
     peer.pending.set(id, finish);
     signal.addEventListener("abort", abort, { once: true });
     try {

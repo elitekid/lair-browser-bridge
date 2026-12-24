@@ -8,7 +8,7 @@ import { installShare } from "./handlers/share";
 import { KEEPALIVE_ALARM, NativeLink } from "./native";
 
 const link = new NativeLink();
-link.setHandlers(createHandlers(link.emit));
+link.setHandlers(createHandlers(link.emit, link.connected));
 installShare(link.connected, link.request);
 installBadge();
 installMarks();

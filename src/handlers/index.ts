@@ -6,7 +6,7 @@ import { input } from "./input";
 import { pageMethods } from "./page";
 import { pointer } from "./pointer";
 import { screencast, type EndReason } from "./screencast";
-import { tabs } from "./tabs";
+import { tabs, undecided } from "./tabs";
 import { windowMethods, installWindows } from "./window";
 
 const tab = { tabId: "number" };
@@ -70,11 +70,11 @@ function validate(name: string, p: Record<string, any>) {
 
 let handlers: Handlers | undefined;
 let output: Emit;
-export function createHandlers(emit: Emit): Handlers {
+export function createHandlers(emit: Emit, connected: () => boolean): Handlers {
   output = emit;
   if (handlers) return handlers;
   const forward: Emit = (name, params) => output(name, params);
-  installDebugger((tabId, dialog) => forward(M.dialogOpening, { tabId, ...dialog }));
+  installDebugger((tabId, dialog) => { if (!undecided.has(tabId)) forward(M.dialogOpening, { tabId, ...dialog }); });
   installWindows();
   const cast = screencast(forward);
   const humanInput = input(forward, id => cast.streamOf(id));
@@ -85,7 +85,7 @@ export function createHandlers(emit: Emit): Handlers {
     aiPointer.forgetTab(id);
   };
   const methods: Handlers["methods"] = Object.create(null);
-  for (const [name, handle] of Object.entries({ ...tabs(forward, forgetTab), ...windowMethods, ...pageMethods(aiPointer), ...cast.methods })) {
+  for (const [name, handle] of Object.entries({ ...tabs(forward, forgetTab, connected), ...windowMethods, ...pageMethods(aiPointer), ...cast.methods })) {
     methods[name] = async (p = {}, expired) => {
       validate(name, p);
       if (name.startsWith("page.") && typeof p.turnId === "string") setTurn(p.tabId, p.turnId);

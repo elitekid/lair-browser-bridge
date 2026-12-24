@@ -9,7 +9,7 @@ Connect this browser to the Lair desktop app on the same computer, so Lair can o
 ## Permission justifications
 
 debugger:
-Every tab action (reading page text, taking screenshots, streaming the tab's screen into the Lair app, clicking and typing) is done with the Chrome DevTools Protocol through chrome.debugger. This lets the extension work with no content scripts and no host permissions. It attaches only to a tab the local Lair app asks for, the browser shows its standard "is debugging this browser" bar while attached, and the user can press Cancel on that bar to detach at any time. Nothing is attached when Lair is not running.
+Every tab action (reading page text, taking screenshots, streaming the tab's screen into the Lair app, clicking and typing) is done with the Chrome DevTools Protocol through chrome.debugger. This lets the extension work with no content scripts and no host permissions. It attaches only to a tab the local Lair app asks for and to new tabs that such a tab opens (so that their dialogs can be answered in Lair), the browser shows its standard "is debugging this browser" bar while attached, and the user can press Cancel on that bar to detach at any time. Nothing is attached before Lair connects. If Lair quits, tabs already attached (and new tabs they open) can stay attached, with the bar showing, until the user presses Cancel or closes them; Lair can no longer read or control them.
 
 nativeMessaging:
 The extension's only connection is to the native messaging host com.lair.browser_bridge, which the Lair desktop app registers on the same computer. It is how Lair sends requests to the extension and gets results back. The host manifest allows only this extension's ID.

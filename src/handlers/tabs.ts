@@ -1,7 +1,7 @@
 import type { Emit, Handlers, TabAssignments } from "../protocol";
 import type { EndReason } from "./screencast";
 import { saveRun } from "../run";
-import { pageState, serialIds, attachSettled, ensureAttached, forget, getTab, onDetach, onEvent, updateIds } from "../cdp";
+import { pageState, serialIds, attach, attachSettled, ensureAttached, forget, getTab, onDetach, onEvent, releaseEarly, updateIds } from "../cdp";
 import { inheritsOpener, toTabInfo } from "../compute/misc";
 import { BridgeError, E, LIMITS, M, POPUP, STORE } from "../protocol";
 import { beforeDetach } from "./mark";
@@ -46,15 +46,18 @@ async function flags(downloadsFor?: string) {
     const state = pageState(info.tabId);
     const downloads = downloadsFor ? state?.downloads?.filter(item => item.turnId === downloadsFor)
       .map(({ guid, name, state }) => ({ guid, name, state })) : undefined;
-    return { ...info, ...assignment, dialog: state?.dialog, downloads };
+    return { ...info, ...assignment, dialog: undecided.has(info.tabId) ? undefined : state?.dialog, downloads };
   };
 }
+
+/** Tabs attached at creation whose parent is not known yet: a dialog there may be a stranger's, so Lair hears of it only once they join. */
+export const undecided = new Set<number>();
 
 function warn(error: unknown) {
   console.warn(String(error).slice(0, LIMITS.errorTextMaxChars));
 }
 
-export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void): Handlers["methods"] {
+export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void, connected: () => boolean): Handlers["methods"] {
   let opening = Promise.resolve();
   const activeTabs = new Map<number, number>();
   let changedDuringSnapshot: Set<number> | undefined = new Set();
@@ -82,8 +85,8 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
     }
   }
   // PROTOCOL 2.4 (conversation of a new tab): a tab a page opened from a Lair tab or a handed-over tab joins that conversation.
-  /** True when it sent tabs.updated for the child. */
-  async function inherit(id: number, parent: number) {
+  /** True when it sent tabs.updated for the child. guessed: see Opener. */
+  async function inherit(id: number, parent: number, guessed?: boolean) {
     await opening;
     const stored = await chrome.storage.session.get([STORE.assignments, STORE.ownedTabs]);
     const source = (stored[STORE.assignments] as TabAssignments | undefined)?.[parent];
@@ -106,16 +109,35 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
       await ensureAttached(id).catch(async error => { warn(error); await assign(id); });
       await saveRun();
     }
-    // tabs.get last, with nothing awaited before emit: a tab closed meanwhile is not announced after tabs.removed.
-    const info = await flags();
-    const child = await chrome.tabs.get(id).catch(() => null);
-    if (child) emit(M.tabsUpdated, { tab: info(child) });
-    else {
+    if (!await announce(id)) {
       await assign(id);
       if (owned) await updateIds(STORE.ownedTabs, id, false);
+    } else if (owned && !guessed && connected() && pageState(parent)) {
+      // Not awaited above: a page that blocks attaching must not keep its tab from being announced.
+      void ensureAttached(id).then(() => announce(id)).catch(warn);
     }
     return true;
   }
+  /** False when the tab is gone. */
+  async function announce(id: number) {
+    // tabs.get last, with nothing awaited before emit: a tab closed meanwhile is not announced after tabs.removed.
+    const info = await flags();
+    const child = await chrome.tabs.get(id).catch(() => null);
+    const tab = child && info(child);
+    if (tab) emit(M.tabsUpdated, { tab });
+    return !!child;
+  }
+  /** A tab Lair opened or a handed-over tab: tabs its page opens join it (see inherit). */
+  const isLairs = (stored: Record<string, unknown>, id: number) => !!(stored[STORE.ownedTabs] as number[] | undefined)?.includes(id) ||
+    !!(stored[STORE.assignments] as TabAssignments | undefined)?.[id]?.transferred;
+  // Kept in memory for tabs.onCreated, where even one storage read can be too late (see there).
+  const lairs: Record<string, unknown> = {};
+  chrome.storage.session.onChanged.addListener(changes => {
+    for (const key of [STORE.ownedTabs, STORE.assignments]) if (key in changes) lairs[key] = changes[key].newValue;
+  });
+  void chrome.storage.session.get([STORE.ownedTabs, STORE.assignments]).then(stored => {
+    for (const key in stored) if (!(key in lairs)) lairs[key] = stored[key];
+  }).catch(warn);
   // Chrome's openerTabId is the tab that was active when the new tab came, not the page that opened it
   // (a background Lair tab's window.open names the active tab). Page.windowOpen from an attached tab names the real one.
   const windowOpens: { parent: number; url: string; at: number }[] = [];
@@ -137,23 +159,39 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
     const fits = (open: { at: number }) => open.at >= since;
     const exact = url ? windowOpens.findIndex(open => fits(open) && open.url === url) : -1;
     const index = exact >= 0 ? exact : anyAddress ? windowOpens.findIndex(fits) : -1;
-    return index < 0 ? undefined : { parent: windowOpens.splice(index, 1)[0].parent, exact: exact >= 0 };
+    if (index < 0) return;
+    const [open] = windowOpens.splice(index, 1);
+    return { parent: open.parent, exact: exact >= 0, guessed: open.url !== url };
   }
-  /** parent: who opened the tab; confirmed: named by that parent's Page.windowOpen (TabInfo.openerTabId). */
-  function openerOf(tab: chrome.tabs.Tab & { id: number }, url: string): Promise<{ parent?: number; confirmed?: true }> {
+  /** parent: who opened the tab; confirmed: named by that parent's Page.windowOpen (TabInfo.openerTabId); guessed: matched by
+   * time although the tab's address is another one or still unknown. It may be a user's own tab, so it is not attached without a command. */
+  type Opener = { parent?: number; confirmed?: true; guessed?: boolean };
+  /** Whether a tab just created may come from a Lair tab's page. Most have no address yet. */
+  function mayJoin(url: string) {
+    if (!connected()) return false;
+    const since = Date.now() - LIMITS.windowOpenMatchMs;
+    return windowOpens.some(open => open.at >= since && (!url || open.url === url) && isLairs(lairs, open.parent));
+  }
+  function openerOf(tab: chrome.tabs.Tab & { id: number }, url: string): Promise<Opener> {
     const since = Date.now() - LIMITS.windowOpenMatchMs;
     return new Promise(resolve => {
-      const end = (found: { parent?: number; confirmed?: true }) => {
+      const end = (found: Opener) => {
         clearTimeout(timer);
         wakers.delete(wake);
         waiting.delete(tab.id);
         resolve(found);
       };
       // No Page.windowOpen: trust openerTabId only when that tab sends no events (not attached by Lair).
-      const done = (found: ReturnType<typeof takeWindowOpen>) => end(found ? { parent: found.parent, ...(found.exact && { confirmed: true as const }) } :
+      const done = (found: ReturnType<typeof takeWindowOpen>) => end(found ? { parent: found.parent, ...(found.exact ? { confirmed: true as const } : { guessed: found.guessed }) } :
         { parent: tab.openerTabId !== undefined && !pageState(tab.openerTabId) ? tab.openerTabId : undefined });
       const wake = () => { const found = takeWindowOpen(url, false, since); if (found) done(found); };
-      const timer = setTimeout(() => done(takeWindowOpen(url, true, since)), LIMITS.windowOpenMatchMs);
+      // A link's tab waiting for its server has an address by now, but no tabs.onUpdated has told it.
+      const timer = setTimeout(async () => {
+        const now = await chrome.tabs.get(tab.id).catch(() => undefined);
+        if (!waiting.has(tab.id)) return;
+        url = now?.pendingUrl || now?.url || url;
+        done(takeWindowOpen(url, true, since));
+      }, LIMITS.windowOpenMatchMs);
       wakers.add(wake);
       waiting.set(tab.id, {
         cancel: () => end({}),
@@ -166,18 +204,36 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void):
     const url = tab.pendingUrl || tab.url || "";
     if (tab.id !== undefined && (tab.openerTabId !== undefined || windowOpens.length) && inheritsOpener(url)) {
       const id = tab.id;
-      void openerOf({ ...tab, id }, url).then(async ({ parent, confirmed }) => {
-        if (parent === undefined || parent === id) return;
-        if (confirmed) await setOpener(id, parent);
+      // Chrome hands a dialog only to a debugger that was there when it opened, and the new page may open one in its
+      // first script (PROTOCOL 2.4 dialogs). The address that names the parent comes too late for that, so a tab that
+      // may be a Lair tab's child is attached at once and let go if it turns out not to be.
+      let stranger = false;
+      const early = mayJoin(url) ? attach(id, () => stranger, tab, true).then(() => true, error => { warn(error); return false; }) : undefined;
+      if (early) undecided.add(id);
+      const decide = () => {
+        const dialog = undecided.delete(id) && pageState(id)?.dialog;
+        if (dialog) emit(M.dialogOpening, { tabId: id, ...dialog });
+      };
+      /** Undoes the early attach unless Lair uses the tab by now, even while this runs. True when it did. */
+      const letGo = async () => {
+        if (!early || isLairs(await chrome.storage.session.get([STORE.ownedTabs, STORE.assignments]), id)) return false;
+        stranger = true; // a pending attach ends itself, unless a command joined it
+        if (!await early) return false;
+        await releaseEarly(id, beforeDetach);
+        return !pageState(id);
+      };
+      void openerOf({ ...tab, id }, url).then(async ({ parent, confirmed, guessed }) => {
+        const child = parent !== undefined && parent !== id;
+        if (child && !guessed && isLairs(lairs, parent)) decide();
+        if (child && confirmed) await setOpener(id, parent);
+        let released = guessed && await letGo();
         // PROTOCOL 2.4 openerTabId: Lair hears of it at once, from inherit or from its own update.
-        if (!await inherit(id, parent) && confirmed) {
-          // tabs.get last, with nothing awaited before emit: a tab closed meanwhile is not announced after tabs.removed.
-          const info = await flags();
-          const child = await chrome.tabs.get(id).catch(() => null);
-          const tab = child && info(child);
-          if (tab) emit(M.tabsUpdated, { tab });
+        const announced = child && await inherit(id, parent, guessed);
+        if (!announced) {
+          released ||= await letGo();
+          if (released || (child && confirmed)) await announce(id);
         }
-      }).catch(warn);
+      }).catch(warn).finally(decide);
     }
     // Only the first tab created there during the call is Lair's; later ones are someone else's.
     if (openingIn === undefined || tab.windowId !== openingIn || tab.id === undefined || openedTabs.length) return;

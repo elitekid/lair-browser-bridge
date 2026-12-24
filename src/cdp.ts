@@ -16,6 +16,8 @@ type Session = {
   ready?: Promise<void>; releasing?: boolean;
   /** Cancel checks of callers that joined a pending attach; dropped once it settles. */
   waiters?: (() => boolean)[];
+  /** Attached ahead of any command (tabs.onCreated) and not used since: releaseEarly may still undo it. */
+  early?: boolean;
 };
 const sessions = new Map<number, Session>();
 /** PROTOCOL 2.4 turnId of the last page.* command per tab, kept apart from the session so a command that attaches first still counts. */
@@ -173,18 +175,44 @@ async function waitForLayout(tabId: number, isCancelled: () => boolean, known?: 
   }
 }
 
-export async function attach(tabId: number, isCancelled?: () => boolean, known?: chrome.tabs.Tab): Promise<void> {
+/**
+ * A dialog that opens meanwhile holds the answers back until it closes: the tab counts as attached then (PROTOCOL 2.4)
+ * and the rest follows. Not through send(), which refuses commands while a dialog is open.
+ */
+async function setUp(tabId: number, session: Session) {
+  const command = (method: string, params = {}) => chrome.debugger.sendCommand({ tabId }, method, params);
+  const work = Promise.all([
+    command("Page.enable"),
+    command("Page.setLifecycleEventsEnabled", { enabled: true }),
+    command("Network.enable"),
+    command("Page.getFrameTree").then((tree: any) => {
+      session.frame ??= tree.frameTree.frame.id;
+      session.document ??= tree.frameTree.frame.loaderId;
+    }),
+  ]);
+  work.catch(() => {}); // the tab may close with its dialog
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const blocked = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new BridgeError(E.timeout, "The page does not answer")), LIMITS.attachSetupMs);
+  });
+  try { await untilDialog(tabId, Promise.race([work, blocked])); }
+  catch (error) { if (!(error instanceof BridgeError) || error.code !== E.dialogOpen) throw error; }
+  finally { clearTimeout(timer); }
+}
+
+export async function attach(tabId: number, isCancelled?: () => boolean, known?: chrome.tabs.Tab, early = false): Promise<void> {
   if (isCancelled?.()) throw new BridgeError(E.notAttached, "Debugger attachment canceled");
   const existing = sessions.get(tabId);
   if (existing?.ready) {
     if (existing.releasing) {
       await existing.ready;
-      return attach(tabId, isCancelled);
+      return attach(tabId, isCancelled, known, early);
     }
+    existing.early &&= early;
     existing.waiters?.push(isCancelled ?? (() => false));
     return existing.ready;
   }
-  const session: Session = { network: {}, waiters: [] };
+  const session: Session = { network: {}, waiters: [], early };
   sessions.set(tabId, session);
   // Nobody is left waiting once the first caller and every caller that joined are canceled.
   const abandoned = () => !!isCancelled?.() && !!session.waiters?.every(cancelled => cancelled());
@@ -213,14 +241,17 @@ export async function attach(tabId: number, isCancelled?: () => boolean, known?:
     let created = false;
     // Listed but not in `sessions`: kept attached across a reload of this extension (src/run.ts). If attaching again
     // fails, Lair hears it as tab.detached (reattach_failed), since it still sees the tab as attached.
-    let restored = false;
+    // Read alongside, not before: a tab a page just opened may show a dialog within milliseconds (PROTOCOL 2.4).
+    const restored = chrome.storage.session.get(STORE.attachedTabs).then(({ [STORE.attachedTabs]: listed }) =>
+      Array.isArray(listed) && listed.includes(tabId), () => false);
     try {
-      const listed = (await chrome.storage.session.get(STORE.attachedTabs))[STORE.attachedTabs];
-      restored = Array.isArray(listed) && listed.includes(tabId);
       await waitForLayout(tabId, abandoned, known);
       if (shouldRelease()) { await forget(tabId); return; }
       try {
-        await chrome.debugger.attach({ tabId }, "1.3");
+        const attaching = chrome.debugger.attach({ tabId }, "1.3");
+        // Without waiting for the answer: from here on Chrome hands dialogs over, and a new page may open one any moment.
+        chrome.debugger.sendCommand({ tabId }, "Page.enable").catch(() => {}); // setUp reports a failure
+        await attaching;
         created = true;
       }
       catch (error) {
@@ -230,28 +261,34 @@ export async function attach(tabId: number, isCancelled?: () => boolean, known?:
       }
       attached = true;
       if (created && shouldRelease() && await release()) return;
-      await send(tabId, "Page.enable");
-      await send(tabId, "Page.setLifecycleEventsEnabled", { enabled: true });
-      await send(tabId, "Network.enable");
-      const tree = await send(tabId, "Page.getFrameTree");
-      session.frame ??= tree.frameTree.frame.id;
-      session.document ??= tree.frameTree.frame.loaderId;
+      await setUp(tabId, session);
       if (sessions.get(tabId) !== session) throw new Error("Debugger detached");
       await updateIds(STORE.attachedTabs, tabId, true);
     } catch (error) {
       if (sessions.get(tabId) === session) {
         if (attached && !handBack()) await chrome.debugger.detach({ tabId }).catch(() => {});
         if (sessions.get(tabId) === session) await forget(tabId);
-        if (restored) notifyDetach(tabId, "reattach_failed");
+        if (await restored) notifyDetach(tabId, "reattach_failed");
       } else if (created && !sessions.has(tabId) && !handBack()) {
         // tab.detach ran while this attach was pending; do not leave the new attachment behind.
         await chrome.debugger.detach({ tabId }).catch(() => {});
       }
-      throw new BridgeError(E.attachFailed, String(error).slice(0, LIMITS.errorTextMaxChars));
+      const blocked = error instanceof BridgeError && error.code === E.timeout;
+      throw new BridgeError(E.attachFailed, String(error).slice(0, LIMITS.errorTextMaxChars), blocked ? { reason: "page_blocked" } : undefined);
     }
     if (created && shouldRelease()) await release();
   })().finally(() => { session.waiters = undefined; });
   return session.ready;
+}
+
+/** Undoes an early attach nothing has used. A command that comes meanwhile waits for this and attaches again. */
+export async function releaseEarly(tabId: number, before: (tabId: number) => Promise<void>) {
+  const session = sessions.get(tabId);
+  if (!session?.early) return;
+  session.releasing = true;
+  session.ready = before(tabId).then(() => chrome.debugger.detach({ tabId })).catch(() => {}) // the tab may be gone
+    .then(() => { if (sessions.get(tabId) === session) return forget(tabId); });
+  await session.ready;
 }
 
 /** Waits for an attach of this tab that is still in progress (it may fail; that is fine here). */

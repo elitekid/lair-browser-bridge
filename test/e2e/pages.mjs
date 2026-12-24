@@ -31,6 +31,10 @@ function html(title, body) {
 }
 
 const pages = new Map([
+  ["/early-alert", `<!doctype html><meta charset="utf-8"><title>Early alert</title><script>alert("early-alert"); window.__answer = "closed";</script>`],
+  ["/secret-alert", `<!doctype html><meta charset="utf-8"><title>Secret alert</title><script>alert("user-secret");</script>`],
+  ["/busy", `<!doctype html><meta charset="utf-8"><title>Busy</title><script>for (const end = Date.now() + 3000; Date.now() < end;);</script>`],
+  ["/early-confirm", `<!doctype html><meta charset="utf-8"><title>Early confirm</title><script>window.__answer = confirm("early-confirm") ? "yes" : "no";</script>`],
   ["/mark", html("Marker", `
     <style>body{margin:0}main{height:100vh;background:#60c060;display:grid;place-items:center}</style>
     <main><button>Target</button></main>`)],
@@ -236,6 +240,10 @@ export async function startPages() {
     }
     if (path === "/file.txt") {
       response.writeHead(200, { "Content-Type": "text/plain", "Content-Disposition": "attachment; filename=lair-e2e.txt" }).end("e2e");
+      return;
+    }
+    if (path === "/late-secret") {
+      setTimeout(() => response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(pages.get("/secret-alert")), 1800);
       return;
     }
     const body = pages.get(path) ?? pages.get("/missing");
