@@ -84,3 +84,15 @@ export function documentMismatch(expect: DocumentExpect, now: DocumentNow): { or
 export function inheritsOpener(url: string): boolean {
   return url === "" || /^(https?:|about:blank|data:|blob:)/i.test(url);
 }
+
+/** PROTOCOL 2.4: index of the Page.windowOpen a new tab takes, or -1. opens: oldest first. created: when the tab came.
+ * others: when the other tabs still waiting for their parent came. The same address is taken at once; anyAddress (the
+ * wait is over) also takes another one, unless it may belong to a tab nearer to it in time. */
+export function pickWindowOpen(opens: { url: string; at: number }[], url: string, anyAddress: boolean, created: number, others: number[]): number {
+  const fits = (open: { at: number }) => open.at >= created - LIMITS.windowOpenMatchMs;
+  const exact = url ? opens.findIndex(open => fits(open) && open.url === url) : -1;
+  if (exact >= 0 || !anyAddress) return exact;
+  // One that came past half the wait may be for a tab not here yet.
+  return opens.findIndex(open => fits(open) && open.at <= created + LIMITS.windowOpenMatchMs / 2 &&
+    !others.some(other => Math.abs(open.at - other) < Math.abs(open.at - created)));
+}

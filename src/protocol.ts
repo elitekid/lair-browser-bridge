@@ -96,6 +96,13 @@ export const LIMITS = {
   nameMaxChars: 200, // page.read: accessible name length
   errorTextMaxChars: 200, // page-derived text kept in error messages (AGENTS.md security)
   shotHeaderChars: 4096, // base64 characters read for an image's size (PNG IHDR, JPEG SOF) before deciding to decode
+  /** How long a capture still has once the page navigated mid-shot (PROTOCOL 2.5). */
+  shotNavigationMs: 1_000,
+  /** How long after a full-page shot frames are still dropped: strip frames can arrive late (PROTOCOL 2.6). */
+  shotSettleMs: 300,
+  shotTileMaxPx: 16_384, // 2.5 full-page shot: device px per capture, each side; Chrome repeats the page beyond it
+  shotMaxSide: 65_500, // 2.5 full-page shot: longer side of the output image (JPEG encoder limit)
+  shotMaxPixels: 268_435_456, // 2.5 full-page shot: output area (canvas limit)
   signalsTextSample: 2_000, // 2.7
   waitTimeoutMs: 10_000, // 2.5 page.wait default
   waitPollMs: 200,

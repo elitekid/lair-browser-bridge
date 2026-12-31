@@ -487,6 +487,7 @@ async function runChecks(context, check) {
     await check("20b browser zoom meta", () => zoomCheck(context, tab().tabId));
     await check("21 screenshot fallback / stalled", () => stallCheck(context, tab().tabId));
     await check("21b screenshot leaves the page still", () => flashCheck(context, tab().tabId));
+    await check("21c full-page screenshot", () => fullPageCheck(context, tab().tabId));
     await check("22 tabs.activate / tabs.activated", () => activateCheck(context, tab().tabId));
     await check("23 documentId / expect", () => documentCheck(context, tab().tabId));
     await check("24 screencast.ended", () => endedCheck(context, tab().tabId));
@@ -707,14 +708,38 @@ async function earlyDialogCheck(context) {
       ["다른 사이트", tab.tabId, open(otherSite + "/early-alert")],
       ["noopener", tab.tabId, open("/early-alert", "noopener")],
       ["작은 창", tab.tabId, open("/early-alert", "width=400,height=300")],
-      ["_blank 링크", tab.tabId, `const a = Object.assign(document.createElement("a"), { href: "/early-alert", target: "_blank" }); document.body.append(a); a.click(); a.remove(); 1`],
+      ["_blank 링크", tab.tabId, `{ const a = Object.assign(document.createElement("a"), { href: "/early-alert", target: "_blank" }); document.body.append(a); a.click(); a.remove(); } 1`],
       ["confirm", tab.tabId, open("/early-confirm")],
       ["넘긴 탭", handed, open("/early-alert")],
     ];
-    for (const [name, parent, expression] of cases) {
+    // Chrome hands a dialog only to a debugger already there, so on a busy machine a new page's first script can beat the
+    // attach (PROTOCOL 2.4). Only that shape is opened again: the child inherited from the right parent and attaching it
+    // ends with page_blocked. Anything else, the same case twice or a third one in a run fails.
+    const missed = [];
+    const dialogOf = async (name, parent, expression) => {
+      const known = new Set((await tabs()).map((t) => t.tabId));
       dialogs.length = 0;
       await run(parent, expression);
-      const dialog = await poll(() => dialogs[0], 10_000, signal, `${name}: 새 창의 page.dialogOpening 미수신`);
+      try {
+        return await poll(() => dialogs[0], 10_000, signal, `${name}: 새 창의 page.dialogOpening 미수신`);
+      } catch (error) {
+        signal.throwIfAborted();
+        const child = (await tabs()).find((t) => !known.has(t.tabId));
+        if (!child) throw error;
+        opened.push(child.tabId);
+        assert.deepEqual([child.openerTabId, child.conversation, child.lairOwned], [parent, "conv-early", parent === tab.tabId],
+          `${error.message}, 새 창이 대화를 물려받지 않음`);
+        const blocked = await rawRequest(context, "tab.attach", { tabId: child.tabId }, 29_000);
+        assert.equal(blocked.error?.data?.reason, "page_blocked", `${error.message}: ${JSON.stringify(blocked)}`);
+        await request("tabs.close", { tabId: child.tabId });
+        const again = missed.includes(name);
+        missed.push(name);
+        assert.ok(!again && missed.length <= 2, `붙기 전에 뜬 대화상자가 잦음: ${missed.join(", ")}`);
+        return null;
+      }
+    };
+    for (const [name, parent, expression] of cases) {
+      const dialog = await dialogOf(name, parent, expression) ?? await dialogOf(name, parent, expression);
       opened.push(dialog.tabId);
       const child = await poll(async () => {
         const t = (await tabs()).find((t) => t.tabId === dialog.tabId);
@@ -797,7 +822,7 @@ async function earlyDialogCheck(context) {
     assert.equal((await tabs()).find((t) => t.tabId === stuck)?.attached, false);
     await request("tabs.close", { tabId: stuck });
     assert.equal((await run(tab.tabId, "2 + 2")).value, 4, "다른 탭이 멈춤");
-    return `${cases.map(([name]) => name).join("·")} 전달과 답, 남의 새 탭은 안 붙음, 붙기 전에 뜬 대화상자는 page_blocked`;
+    return `${cases.map(([name]) => name).join("·")} 전달과 답, 남의 새 탭은 안 붙음, 붙기 전에 뜬 대화상자는 page_blocked${missed.length ? `, 붙기 전에 떠서 다시 연 새 창: ${missed.join("·")}` : ""}`;
   } finally {
     peer.off("page.dialogOpening", onDialog);
     for (const id of opened) await request("tabs.close", { tabId: id }).catch(() => {});
@@ -1653,6 +1678,133 @@ async function flashCheck(context, tabId) {
   return JSON.stringify(out);
 }
 
+// page.screenshot fullPage: long pages (past 16384 device px, taken in pieces), a wide page, maxWidth, browser zoom, a
+// scrolled page, and a running screencast that must not get the thin-strip frames Chrome draws meanwhile.
+async function fullPageCheck(context, mainTabId) {
+  const { peer, origin, signal } = context;
+  const request = (method, params, timeoutMs) => peer.request(method, params, timeoutMs, signal);
+  const { tab } = await request("tabs.open", { url: origin + "/tall", background: false });
+  const tabId = tab.tabId;
+  const { cdp, close } = await browserCdp(context);
+  const evaluate = async (expression, timeout) => (await request("page.evaluate", { tabId, expression, awaitPromise: true }, timeout)).value;
+  let stream;
+  try {
+    const { targetId } = await cdp.call("Target.createTarget", { url: `chrome-extension://${extensionId()}/popup.html`, background: true });
+    const { sessionId } = await cdp.call("Target.attachToTarget", { targetId, flatten: true });
+    await poll(async () => (await cdp.call("Runtime.evaluate", { expression: "document.readyState", returnByValue: true }, sessionId))
+      .result?.value === "complete", 5000, signal, "확장 페이지가 열리지 않음");
+    const setZoom = (zoom) => cdp.call("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression:
+      `chrome.tabs.setZoomSettings(${tabId}, { scope: "per-tab" }).then(() => chrome.tabs.setZoom(${tabId}, ${zoom}))` }, sessionId);
+    const out = [];
+    const base = await evaluate("devicePixelRatio");
+    for (const { query, format = "jpeg", maxWidth = 1600, zoom = 1 } of [
+      { query: "h=20000", format: "png" }, { query: "h=40000" }, { query: "h=20000", maxWidth: 333 },
+      { query: "h=12000", zoom: 1.5 }, { query: "h=2000&wide=20000", maxWidth: 2000 },
+    ]) {
+      await request("page.navigate", { tabId, url: `${origin}/tall?${query}`, waitUntil: "load" }, 8000);
+      await setZoom(zoom);
+      await poll(async () => Math.abs(await evaluate("devicePixelRatio") / zoom - base) < 0.01, 4000, signal, "줌이 안 먹음");
+      await evaluate("scrollTo(0, 500); 1");
+      stream = new Screencast(peer, tabId, 0);
+      stream.keepSize = true;
+      await stream.start(signal);
+      await poll(() => stream.frames.some((frame) => frame.source === "screencast"), 4000, signal, "screencast 프레임 없음");
+      await sleep(300, undefined, { signal });
+      const usual = stream.frames.at(-1).jpeg;
+      const from = stream.frames.length;
+      const started = performance.now();
+      const shot = await request("page.screenshot", { tabId, fullPage: true, format, maxWidth }, 30000);
+      const ms = Math.round(performance.now() - started);
+      const seen = await evaluate(`__tall(${JSON.stringify(shot.data)}, "${format}")`, 30000);
+      const [pageWidth, pageHeight] = seen.page;
+      const fit = Math.min(1, maxWidth / pageWidth);
+      const wanted = [Math.floor(pageWidth * fit + 1e-6), Math.floor(pageHeight * fit + 1e-6)];
+      const facts = JSON.stringify({ query, zoom, maxWidth, ms, shot: [shot.width, shot.height], wanted, seen });
+      assert.deepEqual([shot.width, shot.height], [seen.width, seen.height], `알린 크기와 그림 크기가 다름 ${facts}`);
+      assert.ok(Math.abs(seen.width - wanted[0]) <= 1 && Math.abs(seen.height - wanted[1]) <= 1, `그림 크기가 페이지와 다름 ${facts}`);
+      assert.deepEqual(seen.bad, [], `띠가 되풀이되거나 어긋남 ${facts}`);
+      if (seen.far) assert.ok(seen.far[2] > 200 && seen.far[0] < 60, `넓은 페이지 오른쪽 끝이 없음 ${facts}`);
+      assert.equal(await evaluate("scrollY"), 500, `스크롤 위치가 바뀜 ${facts}`);
+      // Frames keep coming afterwards, and none is the whole page drawn as a strip.
+      const after = stream.frames.length;
+      await evaluate("document.body.style.outline = '1px solid red'; 1");
+      await poll(() => stream.frames.length > after, 4000, signal, `전체 찍기 뒤 프레임이 안 옴 ${facts}`);
+      await sleep(300, undefined, { signal });
+      const odd = stream.frames.slice(from).map((frame) => frame.jpeg)
+        .filter((jpeg) => Math.abs(jpeg.width / jpeg.height - usual.width / usual.height) > 0.05 * usual.width / usual.height);
+      assert.deepEqual(odd.slice(0, 3), [], `전체 찍기 중 모양이 다른 프레임 ${facts} ${JSON.stringify(usual)}`);
+      await stream.stop();
+      stream = undefined;
+      out.push({ query, zoom, ms, image: [shot.width, shot.height] });
+    }
+    // Overlapping shots of one tab: each comes out whole and the screencast goes on.
+    await setZoom(1);
+    await request("page.navigate", { tabId, url: `${origin}/tall?h=40000`, waitUntil: "load" }, 8000);
+    stream = new Screencast(peer, tabId, 0);
+    stream.keepSize = true;
+    await stream.start(signal);
+    await poll(() => stream.frames.length > 0, 4000, signal, "screencast 프레임 없음");
+    await sleep(300, undefined, { signal });
+    const shape = () => { const { jpeg } = stream.frames.at(-1); return jpeg.width / jpeg.height; };
+    const whole = shape();
+    const frameAfter = async (from, detail) => poll(() => stream.frames.length > from, 4000, signal, detail);
+    const together = await Promise.all([true, true, false].map((fullPage) =>
+      request("page.screenshot", { tabId, fullPage }, 30000)));
+    let mark = stream.frames.length;
+    for (const shot of together.slice(0, 2)) {
+      assert.deepEqual((await evaluate(`__tall(${JSON.stringify(shot.data)}, "jpeg")`, 30000)).bad.slice(0, 3), [],
+        "겹쳐 찍은 그림이 섞임");
+    }
+    await evaluate("document.body.style.outline = '2px solid red'; 1");
+    await frameAfter(mark, "겹쳐 찍은 뒤 프레임이 안 옴");
+    // A change while the shot runs still reaches Lair.
+    await sleep(300, undefined, { signal });
+    const during = request("page.screenshot", { tabId, fullPage: true }, 30000);
+    await sleep(150, undefined, { signal });
+    await evaluate("document.body.style.background = 'lime'; 1");
+    await during;
+    mark = stream.frames.length;
+    await frameAfter(mark, "찍는 중 바뀐 화면이 안 옴");
+    // The page moving on mid-shot ends the shot in time, leaves the screencast running and does not spoil the next shot.
+    // "In time" goes by one whole shot here (slow machines take seconds) and stays well under the 30 s of a stuck one.
+    const alone = performance.now();
+    await request("page.screenshot", { tabId, fullPage: true }, 30000);
+    const soon = Math.min(25000, 5000 + 2 * (performance.now() - alone));
+    const moved = [];
+    for (const [fullPage, delay] of [[true, 10], [true, 30], [true, 50], [false, 0], [false, 10], [false, 30]]) {
+      const started = performance.now();
+      const shoot = () => request("page.screenshot", { tabId, fullPage }, 30000).then((shot) => shot, (error) => error.message);
+      const pending = shoot();
+      const queued = shoot();
+      await sleep(delay, undefined, { signal });
+      await request("page.navigate", { tabId, url: `${origin}/tall?h=40000&n=${fullPage}${delay}`, waitUntil: "load" }, 8000);
+      const results = [await pending, await queued];
+      const ms = Math.round(performance.now() - started);
+      const said = results.map((result) => typeof result === "string" ? result : `${result.width}x${result.height}`);
+      const facts = JSON.stringify({ fullPage, delay, ms, said });
+      assert.ok(ms < soon, `이동 중 찍기가 오래 걸림 ${facts} (제한 ${Math.round(soon)})`);
+      const next = await request("page.screenshot", { tabId, fullPage: true }, soon);
+      assert.deepEqual((await evaluate(`__tall(${JSON.stringify(next.data)}, "jpeg")`, 30000)).bad.slice(0, 3), [],
+        `이동 뒤 찍은 그림이 섞임 ${facts}`);
+      mark = stream.frames.length;
+      await evaluate("document.body.style.outline = '3px solid blue'; 1");
+      await frameAfter(mark, `이동 중 찍은 뒤 프레임이 안 옴 ${facts}`);
+      await sleep(2000, undefined, { signal });
+      assert.ok(Math.abs(shape() / whole - 1) < 0.05, `띠 프레임이 마지막 화면으로 남음 ${facts}`);
+      moved.push({ fullPage, delay, ms });
+    }
+    await stream.stop();
+    stream = undefined;
+    out.push({ moved });
+    return JSON.stringify(out);
+  } finally {
+    await stream?.stop().catch(() => {});
+    await request("tabs.close", { tabId }).catch(() => {});
+    await request("tabs.activate", { tabId: mainTabId, by: "user" }).catch(() => {});
+    close();
+  }
+}
+
 // PROTOCOL 2.4 tabs.activate (by agent/user) and the tabs.activated event, including a user switch made
 // through DevTools and a tab in a user window that an agent may not activate.
 async function activateCheck(context, tabId) {
@@ -2410,7 +2562,7 @@ async function main(options) {
   const interrupt = () => controller.abort(new Error("실행 중단"));
   process.once("SIGINT", interrupt);
   process.once("SIGTERM", interrupt);
-  const deadline = setTimeout(() => controller.abort(new Error("180초 제한에 도달하기 전에 정리 시작")), 172000);
+  const deadline = setTimeout(() => controller.abort(new Error("300초 제한에 도달하기 전에 정리 시작")), 292000);
 
   let build;
   let chrome;
@@ -2431,9 +2583,9 @@ async function main(options) {
         console.error(`레지스트리 키 삭제 실패 ${registryKey}: ${errorDetail(error)}`);
       }
     }
-    console.error("180초 제한 초과");
+    console.error("300초 제한 초과");
     process.exit(1);
-  }, 180000);
+  }, 300000);
 
   function record(name, ok, started, detail) {
     report.checks.push({ name, ok, ms: Math.round(performance.now() - started), detail });

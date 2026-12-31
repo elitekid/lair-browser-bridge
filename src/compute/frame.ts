@@ -33,46 +33,60 @@ export function fitScale(cssWidth: number, maxWidth: number): number {
   return cssWidth > 0 ? Math.min(1, maxWidth / cssWidth) : 1;
 }
 
+/** Page.captureScreenshot params without a clip: what the tab shows, as it is (PROTOCOL 2.5). Only jpeg takes a quality. */
+export function screenshotParams(format: "jpeg" | "png", quality: number): Record<string, unknown> {
+  return { format, fromSurface: true, ...(format === "jpeg" && { quality }) };
+}
+
+export type ShotTile = {
+  /** Page.captureScreenshot clip, in DIP (CSS px x browser zoom). */
+  clip: { x: number; y: number; width: number; height: number; scale: 1 };
+  /** Where the captured image goes in the output image, in output px. */
+  dest: { x: number; y: number; width: number; height: number };
+};
+
 /**
- * Page.captureScreenshot params for page.screenshot and the screencast screenshot fallback.
- * viewport = visible area in document CSS px (x/y = visual viewport pageX/pageY), content = full content size (CSS px, for fullPage).
- * Returns { params, width, height } where width/height are the expected output image size in CSS px (width * fit).
- * - format jpeg → include quality; png → no quality.
- * - Not fullPage: no clip. Any clip makes Chrome emulate a viewport for the capture, and a clip.scale below 1 painted the
- *   page shrunk into the top-left corner for a frame, in the tab and in the screencast (2026-12-19). The image comes in
- *   device px; the caller measures it and scales it with shotResize.
- * - fullPage: clip from 0,0 with content size and captureBeyondViewport:true (a full-page shot cannot avoid emulation).
- *   fit = min(fitScale(width, maxWidth), fitScale(height, maxHeight)) when maxHeight is given.
- *   deviceScale = device pixels per CSS px (Chrome multiplies the clip by it). clip.scale = fit / deviceScale.
+ * The pieces of a full-page shot (PROTOCOL 2.5). content = full content size in CSS px, deviceScale = device px per CSS px
+ * (browser zoom included), zoom = browser zoom. width/height = output size: CSS px, shrunk to fit maxWidth, maxSide and
+ * maxPixels, never enlarged. Each tile is at most tileMaxPx device px wide and high. clip.scale stays 1: below 1 Chrome
+ * shows the page shrunk into the top-left corner while it captures.
  */
-export function screenshotPlan(input: {
-  format: "jpeg" | "png";
-  quality: number;
-  fullPage: boolean;
-  maxWidth: number;
-  maxHeight?: number;
-  viewport: { x: number; y: number; width: number; height: number };
+export function fullPagePlan(input: {
   content: { width: number; height: number };
   deviceScale: number;
-}): { params: Record<string, unknown>; width: number; height: number } {
-  const { format, fullPage, viewport, content, quality, maxWidth, maxHeight } = input;
-  const { width, height } = fullPage ? content : viewport;
-  const scale = Math.min(fitScale(width, maxWidth), maxHeight === undefined ? 1 : fitScale(height, maxHeight));
+  zoom: number;
+  maxWidth: number;
+  tileMaxPx?: number;
+  maxSide?: number;
+  maxPixels?: number;
+}): { width: number; height: number; tiles: ShotTile[] } {
+  const { content, maxWidth, tileMaxPx = LIMITS.shotTileMaxPx, maxSide = LIMITS.shotMaxSide, maxPixels = LIMITS.shotMaxPixels } = input;
   const deviceScale = input.deviceScale > 0 ? input.deviceScale : 1;
-  return {
-    params: {
-      format,
-      fromSurface: true,
-      ...(fullPage && { clip: { x: 0, y: 0, width, height, scale: scale / deviceScale }, captureBeyondViewport: true }),
-      ...(format === "jpeg" && { quality }),
-    },
-    width: Math.round(width * scale),
-    height: Math.round(height * scale),
+  const zoom = input.zoom > 0 ? input.zoom : 1;
+  const fit = Math.min(fitScale(content.width, maxWidth), fitScale(content.width, maxSide), fitScale(content.height, maxSide),
+    fitScale(Math.sqrt(content.width * content.height), Math.sqrt(maxPixels)));
+  const size = (css: number) => Math.max(1, Math.floor(css * fit + 1e-6));
+  const out = { width: size(content.width), height: size(content.height) };
+  const step = Math.max(1, Math.floor(tileMaxPx / deviceScale));
+  const cuts = (length: number, outLength: number) => {
+    const list: { start: number; length: number; from: number; to: number }[] = [];
+    const edge = (css: number) => css >= length ? outLength : Math.min(outLength, Math.round(css * fit));
+    for (let start = 0; start === 0 || start < length; start += step) {
+      const part = Math.min(step, length - start);
+      list.push({ start, length: part, from: edge(start), to: edge(start + part) });
+    }
+    return list;
   };
+  const columns = cuts(content.width, out.width);
+  const tiles = cuts(content.height, out.height).flatMap(row => columns.map((column): ShotTile => ({
+    clip: { x: column.start * zoom, y: row.start * zoom, width: column.length * zoom, height: row.length * zoom, scale: 1 },
+    dest: { x: column.from, y: row.from, width: column.to - column.from, height: row.to - row.from },
+  })));
+  return { ...out, tiles };
 }
 
 /**
- * Output size for a viewport shot taken without a clip (screenshotPlan). width/height = the decoded image in device px,
+ * Output size for a viewport shot taken without a clip (screenshotParams). width/height = the decoded image in device px,
  * deviceScale = device px per CSS px. The output is in CSS px (width / deviceScale), shrunk to fit maxWidth and maxHeight
  * (when given), never enlarged. resize is false when that equals the image, so the caller keeps the bytes as they are.
  */

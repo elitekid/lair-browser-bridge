@@ -1,9 +1,9 @@
-import type { FieldExpect, Handlers } from "../protocol";
+import type { FieldExpect, Handlers, MethodHandler } from "../protocol";
 import type { Pointer, PointerTarget } from "./pointer";
 import { markActivity, withoutMark } from "./mark";
 import { documentId as cachedDocument, ensureAttached, send, network, onEvent, untilDialog } from "../cdp";
-import { screenshotPlan } from "../compute/frame";
-import { viewportShot } from "./image";
+import { fullPagePlan, screenshotParams } from "../compute/frame";
+import { fullPageShot, viewportShot, watchNavigation } from "./image";
 import { clickEvents, fieldValue, pressEvents, valueInputTypes } from "../compute/input";
 import { buildPageRead, fieldExpectation } from "../compute/pageRead";
 import { documentMismatch } from "../compute/misc";
@@ -439,7 +439,17 @@ async function history(tabId: number, offset: number) {
   return {};
 }
 
-export function pageMethods(pointer: Pointer): Handlers["methods"] {
+/** page.screenshot of one tab runs one at a time (PROTOCOL 2.5): overlapping captures mix up and can stop the screencast. */
+const shots = new Map<number, Promise<unknown>>();
+function inTurn<T>(tabId: number, job: () => Promise<T>): Promise<T> {
+  const result = (shots.get(tabId) ?? Promise.resolve()).then(job);
+  const tail = result.catch(() => {});
+  shots.set(tabId, tail);
+  void tail.then(() => { if (shots.get(tabId) === tail) shots.delete(tabId); });
+  return result;
+}
+
+export function pageMethods(pointer: Pointer, holdFrames: (tabId: number) => () => void): Handlers["methods"] {
   return {
     [M.pageNavigate]: navigate,
     [M.pageBack]: p => history(p.tabId, -1),
@@ -467,24 +477,31 @@ export function pageMethods(pointer: Pointer): Handlers["methods"] {
       const facts = buildSignals(dom, network(tabId));
       return { ...buildPageRead(raw, { includeHidden, maxChars }, facts, facts.status), documentId };
     },
-    [M.pageScreenshot]: async ({ tabId, format = DEFAULTS.screenshot.format, quality = DEFAULTS.screenshot.quality, fullPage = false,
-      maxWidth = DEFAULTS.screenshot.maxWidth }) => {
-      const { cssVisualViewport, cssContentSize, visualViewport } = await send(tabId, "Page.getLayoutMetrics");
-      const { pageX: x, pageY: y, clientWidth: viewportWidth, clientHeight: viewportHeight } = cssVisualViewport;
-      const deviceScale = visualViewport.clientWidth / viewportWidth;
-      const { params, width, height } = screenshotPlan({ format, quality, fullPage, maxWidth,
-        viewport: { x, y, width: viewportWidth, height: viewportHeight }, content: cssContentSize, deviceScale });
-      const documentId = await knownDocument(tabId);
-      await pointer.hideForShot(tabId);
-      return withoutMark(tabId, async () => {
-        if (!fullPage) {
-          const shot = await viewportShot(tabId, { params, format, quality, deviceScale, maxWidth });
-          return { data: shot.data, format, width: shot.width, height: shot.height, documentId };
-        }
-        const { data } = await send(tabId, "Page.captureScreenshot", params);
-        return { data, format, width, height, documentId };
-      });
-    },
+    [M.pageScreenshot]: (async ({ tabId, format = DEFAULTS.screenshot.format, quality = DEFAULTS.screenshot.quality, fullPage = false,
+      maxWidth = DEFAULTS.screenshot.maxWidth }, expired?: () => boolean) => inTurn(tabId, async () => {
+        if (expired?.()) throw pageTimeout();
+        const { cssVisualViewport, cssContentSize, visualViewport } = await send(tabId, "Page.getLayoutMetrics");
+        const deviceScale = visualViewport.clientWidth / cssVisualViewport.clientWidth;
+        const documentId = await knownDocument(tabId);
+        await pointer.hideForShot(tabId);
+        return withoutMark(tabId, async () => {
+          if (!fullPage) {
+            const params = screenshotParams(format, quality);
+            const shot = await watchNavigation(tabId, capture =>
+              capture(viewportShot(tabId, { params, format, quality, deviceScale, maxWidth })));
+            return { data: shot.data, format, width: shot.width, height: shot.height, documentId };
+          }
+          const zoom = await chrome.tabs.getZoom(tabId).catch(() => 1);
+          const plan = fullPagePlan({ content: cssContentSize, deviceScale, zoom, maxWidth });
+          const release = holdFrames(tabId);
+          try {
+            const data = await fullPageShot(tabId, plan, format, quality, expired);
+            return { data, format, width: plan.width, height: plan.height, documentId };
+          } finally {
+            release();
+          }
+        });
+    })) satisfies MethodHandler,
     [M.pageEvaluate]: async p => {
       await checkDocument(p);
       return { value: await evaluateStrict(p.tabId, p.expression, p.awaitPromise, p.timeoutMs) };

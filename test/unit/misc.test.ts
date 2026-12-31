@@ -1,9 +1,26 @@
 import { describe, it, expect } from "vitest";
-import { backoffMs, checkParams, documentMismatch, tabUrl, toTabInfo } from "../../src/compute/misc";
+import { backoffMs, checkParams, documentMismatch, pickWindowOpen, tabUrl, toTabInfo } from "../../src/compute/misc";
 
 describe("bridge utilities", () => {
   it("doubles reconnect delays up to 30 seconds", () => {
     expect([0, 1, 2, 3, 4, 5, 1000].map(backoffMs)).toEqual([1000, 2000, 4000, 8000, 16000, 30000, 30000]);
+  });
+
+  it("does not give a waiting tab the window open of another new tab", () => {
+    const opens = [{ url: "https://child.example/", at: 1990 }];
+    // Came 1 s before the event: its own tab may not be here yet.
+    expect(pickWindowOpen(opens, "https://other.example/", true, 1000, [])).toBe(-1);
+    // Came 0.3 s before the event, and another waiting tab came right with it.
+    expect(pickWindowOpen(opens, "", true, 1700, [2000])).toBe(-1);
+    // The tab that came with the event takes it, by time or at once by address.
+    expect(pickWindowOpen(opens, "", true, 2000, [1700])).toBe(0);
+    expect(pickWindowOpen(opens, "https://child.example/", false, 2000, [1990])).toBe(0);
+    // A redirected child: another address, the event shortly before or after the tab came.
+    expect(pickWindowOpen(opens, "https://moved.example/", true, 2010, [])).toBe(0);
+    expect(pickWindowOpen(opens, "https://moved.example/", true, 1900, [])).toBe(0);
+    expect(pickWindowOpen(opens, "https://moved.example/", false, 2010, [])).toBe(-1);
+    // Older than the match window.
+    expect(pickWindowOpen(opens, "https://child.example/", true, 3000, [])).toBe(-1);
   });
 
   it("takes a tab's url, else its pending url (Windows first tab), else empty", () => {

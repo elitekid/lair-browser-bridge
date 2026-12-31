@@ -3,7 +3,23 @@
 새 버전을 낼 때 `미출시` 칸을 그 버전 번호로 바꾸고, GitHub 릴리스 본문과 스토어 "이번 판에서 바뀐 점"에 그대로 씁니다(`docs/RELEASE-CHECKLIST.md` E).
 When a version ships, rename the `Unreleased` section to that version and use it for the GitHub release body and the store's "what's new".
 
-## 미출시 / Unreleased
+## 0.1.2
+
+### 한국어
+
+- 전체 페이지를 찍을 때 브라우저 화면이 왼쪽 위로 작아졌다가 돌아오던 문제를 고쳤습니다. 다만 찍는 순간 페이지의 맨 위(아주 긴 페이지는 중간중간)가 잠깐 스쳐 보일 수 있습니다.
+- 아주 긴 페이지를 전체로 찍으면 그림이 깨지던 문제를 고쳤습니다.
+- 브라우저를 확대한 상태에서 전체 페이지를 찍으면 일부만 담기던 문제를 고쳤습니다.
+- 화면을 찍는 중에 페이지가 다른 곳으로 넘어가면 오래 기다리지 않고 실패를 알립니다.
+- Lair가 쓰는 페이지가 새 창을 여는 사이에 다른 새 탭이 함께 생기면, 새 창이 대화에 들어오지 않고 바로 뜬 알림창(alert·confirm)도 Lair에 전달되지 않을 수 있던 문제를 고쳤습니다.
+
+### English
+
+- Fixed the page shrinking into the top-left corner while a full-page screenshot was taken. The top of the page (and, on very long pages, a few other parts) can still flash by for a moment while it is taken.
+- Fixed broken full-page screenshots of very long pages.
+- Fixed full-page screenshots showing only part of the page when the browser is zoomed in.
+- If the page navigates away during a screenshot, it now fails quickly instead of waiting a long time.
+- Fixed a new window opened by a page Lair is using sometimes being confused with another new tab created around the same time. The new window did not join the conversation, and a dialog (alert, confirm) it showed right away could fail to reach Lair.
 
 ## 0.1.1
 

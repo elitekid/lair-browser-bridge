@@ -20,7 +20,8 @@ inputs and outputs plain JSON-serialisable data. When a function's name, argumen
 | frame.ts | `base64Bytes` | base64 string | decoded byte count |
 | frame.ts | `adjustForFrameBytes` | `FrameParams`, bytes, limit? | new `FrameParams` or null |
 | frame.ts | `fitScale` | cssWidth, maxWidth | scale ≤ 1 |
-| frame.ts | `screenshotPlan` | format, quality, fullPage, maxWidth, maxHeight?, viewport `{x,y,width,height}`, content, deviceScale | `{ params, width, height }` (expected image in CSS px; no clip unless fullPage) |
+| frame.ts | `screenshotParams` | format, quality | `Page.captureScreenshot` params without a clip |
+| frame.ts | `fullPagePlan` | content `{width,height}` (CSS px), deviceScale, zoom, maxWidth, tileMaxPx?, maxSide?, maxPixels? | `{ width, height, tiles: [{ clip {x,y,width,height,scale:1} (DIP), dest {x,y,width,height} (output px) }] }` |
 | frame.ts | `shotResize` | `{ width, height, deviceScale, maxWidth, maxHeight? }` (decoded image in device px) | `{ width, height, resize }` (CSS px within the limits; resize false = keep the bytes) |
 | frame.ts | `zoomedMeta` | screencast frame meta (DIP sizes), browser zoom factor | meta with deviceWidth/Height and offsetTop in CSS px (same object when zoom is 1) |
 | flow.ts | `initialFlow` / `flowOnFrame` / `flowOnAck` / `flowOnTick` | `FlowState`, frame or frameId, now, `{ maxUnacked, minIntervalMs }` | `{ state, send }` |
@@ -44,6 +45,7 @@ inputs and outputs plain JSON-serialisable data. When a function's name, argumen
 | misc.ts | `checkParams` | params, spec | error message or null |
 | misc.ts | `documentMismatch` | `{ expectOrigin?, expectDocumentId? }`, `{ url, documentId }` | `{ origin, documentId }` or null |
 | misc.ts | `inheritsOpener` | new tab url (pendingUrl or url, "" when unknown) | boolean (PROTOCOL 2.4) |
+| misc.ts | `pickWindowOpen` | `{ url, at }[]` (oldest first), tab url, anyAddress, tab created time, other waiting tabs' created times | index of the `Page.windowOpen` the tab takes, or -1 (PROTOCOL 2.4) |
 | share.ts | `cleanUrl` | url | url without user name and password |
 | share.ts | `sniffImage` | first bytes (number[]) | `"image/png" \| "image/jpeg" \| "image/gif" \| "image/webp"` or null |
 | share.ts | `imagePlan` | width, height, source type or null, maxSide? | `{ width, height, encode: "image/png" \| "image/jpeg" \| null }` (PROTOCOL 2.9) |

@@ -85,7 +85,7 @@ export function createHandlers(emit: Emit, connected: () => boolean): Handlers {
     aiPointer.forgetTab(id);
   };
   const methods: Handlers["methods"] = Object.create(null);
-  for (const [name, handle] of Object.entries({ ...tabs(forward, forgetTab, connected), ...windowMethods, ...pageMethods(aiPointer), ...cast.methods })) {
+  for (const [name, handle] of Object.entries({ ...tabs(forward, forgetTab, connected), ...windowMethods, ...pageMethods(aiPointer, cast.holdFrames), ...cast.methods })) {
     methods[name] = async (p = {}, expired) => {
       validate(name, p);
       if (name.startsWith("page.") && typeof p.turnId === "string") setTurn(p.tabId, p.turnId);

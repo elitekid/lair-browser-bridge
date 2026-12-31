@@ -1,8 +1,8 @@
-/** Viewport screenshots taken without a clip (PROTOCOL 2.5 page.screenshot, 2.6 screenshot fallback). */
+/** Screenshots (PROTOCOL 2.5 page.screenshot, 2.6 screenshot fallback). */
 
-import { shotResize } from "../compute/frame";
-import { send } from "../cdp";
-import { LIMITS } from "../protocol";
+import { screenshotParams, shotResize, type ShotTile } from "../compute/frame";
+import { onEvent, send } from "../cdp";
+import { BridgeError, E, LIMITS } from "../protocol";
 
 export async function toBase64(blob: Blob): Promise<string> {
   const bytes = new Uint8Array(await blob.arrayBuffer());
@@ -69,4 +69,67 @@ export async function viewportShot(tabId: number, shot: {
   } finally {
     bitmap.close();
   }
+}
+
+/**
+ * PROTOCOL 2.5: the page can move on mid-shot, and Chrome may then never answer a capture. Once the main frame has
+ * navigated, `capture` gives a command LIMITS.shotNavigationMs more (Chrome should be done with it before the next
+ * shot starts), then fails. `moved` throws if the page navigated.
+ */
+export async function watchNavigation<T>(tabId: number,
+  run: (capture: <R>(command: Promise<R>) => Promise<R>, moved: () => void) => Promise<T>): Promise<T> {
+  const message = "Page navigated during the screenshot";
+  const error = () => new BridgeError(E.cdpError, message, { cdp: message });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let unsubscribe: (() => void) | undefined;
+  const gaveUp = new Promise<never>((_, reject) => {
+    unsubscribe = onEvent((id, method, p) => {
+      if (id !== tabId || method !== "Page.frameNavigated" || p.frame?.parentId) return;
+      timer ??= setTimeout(() => reject(error()), LIMITS.shotNavigationMs);
+    });
+  });
+  gaveUp.catch(() => {}); // it can fire between two commands; the next race still sees it
+  try {
+    return await run(command => Promise.race([command, gaveUp]), () => { if (timer !== undefined) throw error(); });
+  } finally {
+    unsubscribe!();
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * A full-page shot cut as compute/frame fullPagePlan says, drawn into one image of the planned size. One decoded piece is
+ * held at a time; a single piece that already has the planned size is returned as it came.
+ */
+export async function fullPageShot(tabId: number, plan: { width: number; height: number; tiles: ShotTile[] },
+  format: "jpeg" | "png", quality: number, expired?: () => boolean): Promise<string> {
+  const mime = `image/${format}`;
+  let canvas: OffscreenCanvas | undefined;
+  let context: OffscreenCanvasRenderingContext2D | null = null;
+  const whole = await watchNavigation(tabId, async (capture, moved) => {
+    for (const { clip, dest } of plan.tiles) {
+      // Lair already got `timeout`: do not go on capturing a very long page.
+      if (expired?.()) throw new BridgeError(E.timeout, "Screenshot timed out");
+      const { data } = await capture(send(tabId, "Page.captureScreenshot",
+        { ...screenshotParams(format, quality), clip, captureBeyondViewport: true }));
+      if (plan.tiles.length > 1) moved(); // pieces of two documents do not make one picture
+      const header = plan.tiles.length === 1 ? headerSize(data, format) : undefined;
+      if (header?.width === plan.width && header.height === plan.height) return data;
+      if (!context) {
+        canvas = new OffscreenCanvas(plan.width, plan.height);
+        context = canvas.getContext("2d");
+        if (!context) throw new Error("no 2d context");
+        context.imageSmoothingQuality = "high";
+      }
+      const bitmap = await createImageBitmap(await (await fetch(`data:${mime};base64,${data}`)).blob());
+      try {
+        context.drawImage(bitmap, dest.x, dest.y, dest.width, dest.height);
+      } finally {
+        bitmap.close();
+      }
+    }
+  });
+  if (whole !== undefined) return whole;
+  const blob = await canvas!.convertToBlob(format === "jpeg" ? { type: mime, quality: quality / 100 } : { type: mime });
+  return toBase64(blob);
 }

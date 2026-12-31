@@ -224,6 +224,42 @@ const pages = new Map([
         return out;
       };
     </script>`)],
+  // Full-page shot: bands of 100 CSS px, each coloured by its number, and a blue box at the right end of ?wide=N pages.
+  ["/tall", html("Lair Tall", `
+    <style>html,body{margin:0}.band{height:100px}#far{position:absolute;top:0;width:100px;height:100px;background:rgb(0,0,255)}</style>
+    <script>
+      const query = new URLSearchParams(location.search);
+      const colour = (i) => [(i % 20) * 12 + 10, Math.floor(i / 20) * 12 + 10, 128];
+      for (let i = 0; i < Number(query.get('h') || 12000) / 100; i++) {
+        const band = document.body.appendChild(document.createElement('div'));
+        band.className = 'band';
+        band.style.background = 'rgb(' + colour(i) + ')';
+      }
+      if (query.has('wide')) {
+        const far = document.body.appendChild(document.createElement('div'));
+        far.id = 'far';
+        far.style.left = Number(query.get('wide')) - 100 + 'px';
+      }
+      // Bands that are not where they belong in a full-page picture of this page (repeated, missing, or misplaced).
+      window.__tall = async (data, format) => {
+        const image = await createImageBitmap(await (await fetch('data:image/' + format + ';base64,' + data)).blob());
+        const canvas = new OffscreenCanvas(image.width, image.height);
+        const context = canvas.getContext('2d', { willReadFrequently: true });
+        context.drawImage(image, 0, 0);
+        const { scrollWidth, scrollHeight } = document.documentElement;
+        const scale = image.height / scrollHeight;
+        const bad = [];
+        const bands = document.querySelectorAll('.band').length;
+        const column = document.querySelector('.band').getBoundingClientRect().width / 2; // a wide page's bands end early
+        for (let i = 0; i < bands; i++) {
+          const got = context.getImageData(Math.floor(column * scale), Math.floor((i * 100 + 50) * scale), 1, 1).data;
+          if (colour(i).some((value, k) => Math.abs(value - got[k]) > 5)) bad.push([i, got[0], got[1], got[2]]);
+        }
+        const far = query.has('wide')
+          ? [...context.getImageData(Math.floor((Number(query.get('wide')) - 50) * scale), Math.floor(50 * scale), 1, 1).data] : null;
+        return { width: image.width, height: image.height, page: [scrollWidth, scrollHeight], bad: bad.slice(0, 3), bands, far };
+      };
+    </script>`)],
   ["/missing", html("Missing", "<p>Page not found.</p>")],
 ]);
 

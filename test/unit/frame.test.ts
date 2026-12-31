@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { adjustForFrameBytes, base64Bytes, fitScale, screenshotPlan, shotResize, zoomedMeta } from "../../src/compute/frame";
+import { adjustForFrameBytes, base64Bytes, fitScale, fullPagePlan, screenshotParams, shotResize, zoomedMeta } from "../../src/compute/frame";
 import { LIMITS } from "../../src/protocol";
 
 describe("frame sizing", () => {
@@ -25,30 +25,53 @@ describe("frame sizing", () => {
     expect(fitScale(0, 800)).toBe(1);
   });
 
-  it("plans a viewport JPEG without a clip and a full-page PNG with one, with rounded output sizes", () => {
-    const sizes = { viewport: { x: 0, y: 0, width: 400, height: 201 }, content: { width: 800, height: 1010 }, deviceScale: 1 };
-    const common = { ...sizes, maxWidth: 200, quality: 70 };
-    expect(screenshotPlan({ ...common, fullPage: false, format: "jpeg" })).toStrictEqual({
-      width: 200, height: 101,
-      params: { format: "jpeg", quality: 70, fromSurface: true },
-    });
-    expect(screenshotPlan({ ...common, fullPage: true, format: "png" })).toStrictEqual({
-      width: 200, height: 253,
-      params: {
-        format: "png", fromSurface: true, captureBeyondViewport: true,
-        clip: { x: 0, y: 0, width: 800, height: 1010, scale: 0.25 },
-      },
-    });
+  it("never clips a viewport shot and gives only jpeg a quality", () => {
+    expect(screenshotParams("jpeg", 70)).toStrictEqual({ format: "jpeg", fromSurface: true, quality: 70 });
+    expect(screenshotParams("png", 70)).toStrictEqual({ format: "png", fromSurface: true });
   });
 
-  it("never clips a viewport shot, even scrolled or high-DPI; fullPage stays at the origin", () => {
-    const sizes = { viewport: { x: 10, y: 300, width: 400, height: 200 }, content: { width: 800, height: 1000 }, deviceScale: 2 };
-    const common = { ...sizes, maxWidth: 400, quality: 70, format: "jpeg" as const };
-    expect(screenshotPlan({ ...common, fullPage: false }).params).not.toHaveProperty("clip");
-    expect(screenshotPlan({ ...common, fullPage: true }).params.clip)
-      .toEqual({ x: 0, y: 0, width: 800, height: 1000, scale: 0.25 });
-    expect(screenshotPlan({ ...common, fullPage: false, maxHeight: 100 })).toMatchObject({ width: 200, height: 100 });
-    expect(screenshotPlan({ ...common, fullPage: true, deviceScale: 0 }).params.clip).toMatchObject({ scale: 0.5 });
+  it("plans a full-page shot at clip scale 1 and shrinks it in the output", () => {
+    const plan = fullPagePlan({ content: { width: 800, height: 1010 }, deviceScale: 2, zoom: 1, maxWidth: 400 });
+    expect(plan).toStrictEqual({ width: 400, height: 505, tiles: [{
+      clip: { x: 0, y: 0, width: 800, height: 1010, scale: 1 }, dest: { x: 0, y: 0, width: 400, height: 505 },
+    }] });
+    expect(fullPagePlan({ content: { width: 300, height: 200 }, deviceScale: 0, zoom: 0, maxWidth: 1600 }))
+      .toMatchObject({ width: 300, height: 200, tiles: [{ clip: { width: 300, height: 200 } }] });
+  });
+
+  it("gives the clip in DIP (CSS px x browser zoom)", () => {
+    const plan = fullPagePlan({ content: { width: 600, height: 1000 }, deviceScale: 3, zoom: 1.5, maxWidth: 600 });
+    expect(plan.tiles[0]!.clip).toEqual({ x: 0, y: 0, width: 900, height: 1500, scale: 1 });
+    expect(plan).toMatchObject({ width: 600, height: 1000 });
+  });
+
+  it("cuts a long page into pieces of at most 16384 device px with no gap between them", () => {
+    const plan = fullPagePlan({ content: { width: 900, height: 20000 }, deviceScale: 2, zoom: 1, maxWidth: 450 });
+    expect(plan).toMatchObject({ width: 450, height: 10000 });
+    expect(plan.tiles.map(t => [t.clip.y, t.clip.height, t.dest.y, t.dest.height]))
+      .toEqual([[0, 8192, 0, 4096], [8192, 8192, 4096, 4096], [16384, 3616, 8192, 1808]]);
+    for (const [zoom, deviceScale, maxWidth] of [[1.5, 3, 700], [1, 1.25, 333]] as const) {
+      const { height, tiles } = fullPagePlan({ content: { width: 901, height: 40007 }, deviceScale, zoom, maxWidth });
+      tiles.reduce((end, t) => {
+        expect(t.dest.y).toBe(end);
+        expect(t.clip.height / zoom * deviceScale).toBeLessThanOrEqual(16384);
+        return t.dest.y + t.dest.height;
+      }, 0);
+      expect(tiles.at(-1)!.dest.y + tiles.at(-1)!.dest.height).toBe(height);
+    }
+  });
+
+  it("cuts a wide page across as well", () => {
+    const { tiles } = fullPagePlan({ content: { width: 10000, height: 500 }, deviceScale: 2, zoom: 1, maxWidth: 1600 });
+    expect(tiles.map(t => [t.clip.x, t.clip.width, t.dest.x, t.dest.width])).toEqual([[0, 8192, 0, 1311], [8192, 1808, 1311, 289]]);
+  });
+
+  it("keeps the output within the longest side and the canvas area", () => {
+    expect(fullPagePlan({ content: { width: 1000, height: 131000 }, deviceScale: 1, zoom: 1, maxWidth: 1600 }))
+      .toMatchObject({ width: 500, height: 65500 });
+    const { width, height } = fullPagePlan({ content: { width: 20000, height: 20000 }, deviceScale: 1, zoom: 1, maxWidth: 20000 });
+    expect(width * height).toBeLessThanOrEqual(268_435_456);
+    expect(width).toBe(16384);
   });
 
   it("scales a device-pixel shot to CSS px within the limits and keeps a fitting one as is", () => {

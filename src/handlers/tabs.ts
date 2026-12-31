@@ -2,7 +2,7 @@ import type { Emit, Handlers, TabAssignments } from "../protocol";
 import type { EndReason } from "./screencast";
 import { saveRun } from "../run";
 import { pageState, serialIds, attach, attachSettled, ensureAttached, forget, getTab, onDetach, onEvent, releaseEarly, updateIds } from "../cdp";
-import { inheritsOpener, toTabInfo } from "../compute/misc";
+import { inheritsOpener, pickWindowOpen, toTabInfo } from "../compute/misc";
 import { BridgeError, E, LIMITS, M, POPUP, STORE } from "../protocol";
 import { beforeDetach } from "./mark";
 import { creatingWindow, ensureWindow, groupLairTab, takeInitialTab } from "./window";
@@ -144,24 +144,22 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void, 
   const wakers = new Set<() => void>();
   /** New tabs still waiting for their parent: closing one ends its wait so it does not take another tab's event,
    * and the address a link's tab gets after onCreated (created with none) is matched at once. */
-  const waiting = new Map<number, { cancel: () => void; address: (url: string) => void }>();
+  const waiting = new Map<number, { created: number; cancel: () => void; address: (url: string) => void }>();
   onEvent((tabId, method, params) => {
     if (method !== "Page.windowOpen") return;
     windowOpens.push({ parent: tabId, url: String(params.url ?? ""), at: Date.now() });
     if (windowOpens.length > LIMITS.windowOpens) windowOpens.shift();
     for (const wake of wakers) wake();
   });
-  // The same address is taken at once; any other only when the wait ends, so a tab still waiting does not take
-  // the event of a tab created after it. Only events from the match window around the tab's creation count.
+  // Which event is taken: pickWindowOpen (compute).
   // exact: matched by address, so the parent is sure (TabInfo.openerTabId); any other match may be another tab's event.
-  function takeWindowOpen(url: string, anyAddress: boolean, since: number) {
+  function takeWindowOpen(url: string, anyAddress: boolean, tabId: number, created: number) {
     while (windowOpens.length && windowOpens[0].at < Date.now() - 2 * LIMITS.windowOpenMatchMs) windowOpens.shift();
-    const fits = (open: { at: number }) => open.at >= since;
-    const exact = url ? windowOpens.findIndex(open => fits(open) && open.url === url) : -1;
-    const index = exact >= 0 ? exact : anyAddress ? windowOpens.findIndex(fits) : -1;
+    const others = [...waiting].flatMap(([id, other]) => id === tabId ? [] : [other.created]);
+    const index = pickWindowOpen(windowOpens, url, anyAddress, created, others);
     if (index < 0) return;
     const [open] = windowOpens.splice(index, 1);
-    return { parent: open.parent, exact: exact >= 0, guessed: open.url !== url };
+    return { parent: open.parent, exact: !!url && open.url === url, guessed: open.url !== url };
   }
   /** parent: who opened the tab; confirmed: named by that parent's Page.windowOpen (TabInfo.openerTabId); guessed: matched by
    * time although the tab's address is another one or still unknown. It may be a user's own tab, so it is not attached without a command. */
@@ -173,7 +171,7 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void, 
     return windowOpens.some(open => open.at >= since && (!url || open.url === url) && isLairs(lairs, open.parent));
   }
   function openerOf(tab: chrome.tabs.Tab & { id: number }, url: string): Promise<Opener> {
-    const since = Date.now() - LIMITS.windowOpenMatchMs;
+    const created = Date.now();
     return new Promise(resolve => {
       const end = (found: Opener) => {
         clearTimeout(timer);
@@ -184,16 +182,17 @@ export function tabs(emit: Emit, stop: (id: number, reason: EndReason) => void, 
       // No Page.windowOpen: trust openerTabId only when that tab sends no events (not attached by Lair).
       const done = (found: ReturnType<typeof takeWindowOpen>) => end(found ? { parent: found.parent, ...(found.exact ? { confirmed: true as const } : { guessed: found.guessed }) } :
         { parent: tab.openerTabId !== undefined && !pageState(tab.openerTabId) ? tab.openerTabId : undefined });
-      const wake = () => { const found = takeWindowOpen(url, false, since); if (found) done(found); };
+      const wake = () => { const found = takeWindowOpen(url, false, tab.id, created); if (found) done(found); };
       // A link's tab waiting for its server has an address by now, but no tabs.onUpdated has told it.
       const timer = setTimeout(async () => {
         const now = await chrome.tabs.get(tab.id).catch(() => undefined);
         if (!waiting.has(tab.id)) return;
         url = now?.pendingUrl || now?.url || url;
-        done(takeWindowOpen(url, true, since));
+        done(takeWindowOpen(url, true, tab.id, created));
       }, LIMITS.windowOpenMatchMs);
       wakers.add(wake);
       waiting.set(tab.id, {
+        created,
         cancel: () => end({}),
         address: next => { if (next && next !== url) { url = next; wake(); } },
       });
